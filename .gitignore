@@ -1,0 +1,24 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Secrets & Local Credentials
+.env
+.env.local
+*.secret.json
+
+# Local Runtime State & Market Cache (regenerated automatically)
+logs/
+data/cache/
+data/runtime/
+data/*.db
+data/*.db-journal
+research/results/strategy_navs_2024_2026.csv
+
+# macOS
+.DS_Store

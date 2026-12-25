@@ -1,0 +1,29 @@
+{
+  "strategy_name": "AH-Structural-MultiFactor-Alpha",
+  "initial_capital_cny": 1000000.0,
+  "broker_mode": "local_paper",
+  "dashboard_host": "127.0.0.1",
+  "dashboard_port": 8688,
+  "poll_interval_seconds": 30,
+  "strategy_params": {
+    "top_k": 4,
+    "max_per_category": 2,
+    "rebalance_interval_days": 5,
+    "rebalance_band": 0.04,
+    "target_annual_vol": 0.18,
+    "max_single_weight": 0.30,
+    "atr_stop_multiplier": 3.0,
+    "max_entry_rsi": 82.0,
+    "cooldown_days": 5
+  },
+  "futu": {
+    "host": "127.0.0.1",
+    "port": 11111,
+    "trd_env": "SIMULATE",
+    "security_firm": "FUTUSECURITIES"
+  },
+  "longport": {
+    "env": "paper",
+    "note": "Set LONGPORT_APP_KEY, LONGPORT_APP_SECRET, LONGPORT_ACCESS_TOKEN in .env"
+  }
+}

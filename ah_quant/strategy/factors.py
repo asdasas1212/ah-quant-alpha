@@ -1,0 +1,237 @@
+"""
+Multi-Horizon Cross-Market Factor Library for A+H Quantitative Strategy.
+
+Factors computed strictly from causal historical data up to bar `t` (zero lookahead):
+- Risk-Adjusted Momentum (10d, 20d, 60d return / realized annualized volatility)
+- Kaufman Trend Efficiency Ratio (20d directional displacement / cumulative path length)
+- Dual Moving Average Structure (MA20, MA50)
+- Wilder RSI-14 (overbought blow-off filter)
+- Wilder ATR-14 & 15-Day Rolling High (Chandelier trailing stop anchor)
+- Cross-Market Breadth Thermometer (% of A+H risk equities above MA20 & MA50)
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, asdict
+from typing import Dict, List
+
+import numpy as np
+import pandas as pd
+
+from ah_quant.universe import ASSET_BY_SYMBOL
+
+
+@dataclass
+class AssetFactorRow:
+    symbol: str
+    name: str
+    market: str
+    category: str
+    close: float
+    ma20: float
+    ma50: float
+    ret10_pct: float
+    ret20_pct: float
+    ret60_pct: float
+    vol20_pct: float
+    rsi14: float
+    atr14: float
+    chandelier_stop: float
+    efficiency20: float
+    trend_qualified: bool
+    composite_score: float
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class FactorSnapshot:
+    as_of_date: str
+    breadth_above_ma20_pct: float
+    breadth_above_ma50_pct: float
+    breadth_composite_pct: float
+    market_regime: str  # "BULL_EXPANSION" | "STRUCTURAL_ROTATION" | "DEFENSIVE_BEAR"
+    rankings: List[AssetFactorRow]
+
+    def to_dict(self) -> dict:
+        return {
+            "as_of_date": self.as_of_date,
+            "breadth_above_ma20_pct": self.breadth_above_ma20_pct,
+            "breadth_above_ma50_pct": self.breadth_above_ma50_pct,
+            "breadth_composite_pct": self.breadth_composite_pct,
+            "market_regime": self.market_regime,
+            "rankings": [r.to_dict() for r in self.rankings],
+        }
+
+
+def calc_rsi(close: pd.DataFrame, period: int = 14) -> pd.DataFrame:
+    delta = close.diff()
+    gain = delta.clip(lower=0.0).ewm(alpha=1.0 / period, adjust=False).mean()
+    loss = (-delta.clip(upper=0.0)).ewm(alpha=1.0 / period, adjust=False).mean()
+    rs = gain / loss.replace(0.0, np.nan)
+    return (100.0 - (100.0 / (1.0 + rs))).fillna(50.0)
+
+
+def calc_atr(high: pd.DataFrame, low: pd.DataFrame, close: pd.DataFrame, period: int = 14) -> pd.DataFrame:
+    prev_close = close.shift(1)
+    tr = np.maximum(
+        high - low,
+        np.maximum((high - prev_close).abs(), (low - prev_close).abs()),
+    )
+    return tr.ewm(alpha=1.0 / period, adjust=False).mean()
+
+
+def compute_factor_panels(
+    high_df: pd.DataFrame, low_df: pd.DataFrame, close_df: pd.DataFrame
+) -> Dict[str, pd.DataFrame]:
+    """Vectorized causal factor computation across full date x symbol matrix."""
+    rets = close_df.pct_change()
+    vol20 = (rets.rolling(20).std() * math.sqrt(250.0)).clip(lower=0.09)
+    vol60 = (rets.rolling(60).std() * math.sqrt(250.0)).clip(lower=0.09)
+    mom10 = close_df.pct_change(10)
+    mom20 = close_df.pct_change(20)
+    mom60 = close_df.pct_change(60)
+    ma20 = close_df.rolling(20).mean()
+    ma50 = close_df.rolling(50).mean()
+    rsi14 = calc_rsi(close_df, 14)
+    atr14 = calc_atr(high_df, low_df, close_df, 14)
+    roll_high15 = high_df.rolling(15).max()
+    abs_path20 = close_df.diff().abs().rolling(20).sum()
+    eff20 = ((close_df - close_df.shift(20)).abs() / abs_path20.replace(0.0, np.nan)).fillna(0.3)
+
+    return {
+        "vol20": vol20,
+        "vol60": vol60,
+        "mom10": mom10,
+        "mom20": mom20,
+        "mom60": mom60,
+        "ma20": ma20,
+        "ma50": ma50,
+        "rsi14": rsi14,
+        "atr14": atr14,
+        "roll_high15": roll_high15,
+        "eff20": eff20,
+    }
+
+
+def score_single_asset(
+    symbol: str,
+    close_v: float,
+    ma20_v: float,
+    ma50_v: float,
+    r10: float,
+    r20: float,
+    r60: float,
+    v20: float,
+    v60: float,
+    eff_v: float,
+    rsi_v: float,
+    is_incumbent: bool = False,
+    max_entry_rsi: float = 82.0,
+) -> tuple[bool, float]:
+    """Return (trend_qualified, composite_alpha_score) for a candidate asset."""
+    spec = ASSET_BY_SYMBOL[symbol]
+    if spec.category == "BOND":
+        return False, 0.0
+    if any(pd.isna(x) for x in (close_v, ma20_v, ma50_v, r20, r60, v20, v60)):
+        return False, -99.0
+
+    # Absolute Dual-Horizon Trend Filter: above MA50 & holding near/above MA20 & positive medium-term drift
+    qualified = (
+        close_v >= ma50_v
+        and close_v >= ma20_v * 0.985
+        and (0.6 * r20 + 0.4 * r60) > 0.0
+        and (is_incumbent or rsi_v <= max_entry_rsi)
+    )
+
+    friction_adj = -0.10 if (spec.market == "HK" and spec.asset_type == "STOCK") else 0.0
+    incumbent_bonus = 0.15 if is_incumbent else 0.0
+    raw_score = (
+        0.45 * (r20 / max(v20, 0.09))
+        + 0.35 * (r60 / max(v60, 0.09))
+        + 0.20 * (r10 / max(v20, 0.09))
+        + 0.25 * eff_v
+        + friction_adj
+        + incumbent_bonus
+    )
+    return bool(qualified and raw_score > 0.10), round(float(raw_score), 4)
+
+
+def compute_factor_snapshot(
+    high_df: pd.DataFrame,
+    low_df: pd.DataFrame,
+    close_df: pd.DataFrame,
+    as_of_idx: int = -1,
+    incumbents: set[str] | None = None,
+    atr_stop_mult: float = 3.0,
+    max_entry_rsi: float = 82.0,
+) -> FactorSnapshot:
+    """Build full human-inspectable factor ranking & regime thermometer as of `as_of_idx`."""
+    inc = incumbents or set()
+    panels = compute_factor_panels(high_df, low_df, close_df)
+    dt = close_df.index[as_of_idx]
+
+    equity_syms = [s for s in close_df.columns if ASSET_BY_SYMBOL[s].category not in ("BOND", "GOLD")]
+    above20 = sum(1 for s in equity_syms if close_df.at[dt, s] > panels["ma20"].at[dt, s]) / len(equity_syms)
+    above50 = sum(1 for s in equity_syms if close_df.at[dt, s] > panels["ma50"].at[dt, s]) / len(equity_syms)
+    breadth = 0.5 * above20 + 0.5 * above50
+    if breadth >= 0.55:
+        regime = "BULL_EXPANSION"
+    elif breadth >= 0.25:
+        regime = "STRUCTURAL_ROTATION"
+    else:
+        regime = "DEFENSIVE_BEAR"
+
+    rows: List[AssetFactorRow] = []
+    for sym in close_df.columns:
+        spec = ASSET_BY_SYMBOL[sym]
+        c = float(close_df.at[dt, sym])
+        m20 = float(panels["ma20"].at[dt, sym])
+        m50 = float(panels["ma50"].at[dt, sym])
+        r10 = float(panels["mom10"].at[dt, sym])
+        r20 = float(panels["mom20"].at[dt, sym])
+        r60 = float(panels["mom60"].at[dt, sym])
+        v20 = float(panels["vol20"].at[dt, sym])
+        v60 = float(panels["vol60"].at[dt, sym])
+        rsi_v = float(panels["rsi14"].at[dt, sym])
+        atr_v = float(panels["atr14"].at[dt, sym])
+        rh15 = float(panels["roll_high15"].at[dt, sym])
+        eff_v = float(panels["eff20"].at[dt, sym])
+
+        qual, score = score_single_asset(
+            sym, c, m20, m50, r10, r20, r60, v20, v60, eff_v, rsi_v,
+            is_incumbent=(sym in inc), max_entry_rsi=max_entry_rsi
+        )
+        chand_stop = max(rh15 - atr_stop_mult * atr_v, m50 * 0.975) if pd.notna(rh15) and pd.notna(m50) else c * 0.92
+        rows.append(
+            AssetFactorRow(
+                symbol=sym,
+                name=spec.name,
+                market=spec.market,
+                category=spec.category,
+                close=round(c, 4),
+                ma20=round(m20, 4) if pd.notna(m20) else c,
+                ma50=round(m50, 4) if pd.notna(m50) else c,
+                ret10_pct=round(r10 * 100, 2) if pd.notna(r10) else 0.0,
+                ret20_pct=round(r20 * 100, 2) if pd.notna(r20) else 0.0,
+                ret60_pct=round(r60 * 100, 2) if pd.notna(r60) else 0.0,
+                vol20_pct=round(v20 * 100, 2) if pd.notna(v20) else 0.0,
+                rsi14=round(rsi_v, 1) if pd.notna(rsi_v) else 50.0,
+                atr14=round(atr_v, 4) if pd.notna(atr_v) else 0.0,
+                chandelier_stop=round(chand_stop, 4),
+                efficiency20=round(eff_v, 3) if pd.notna(eff_v) else 0.0,
+                trend_qualified=qual,
+                composite_score=score,
+            )
+        )
+
+    rows.sort(key=lambda r: (r.trend_qualified, r.composite_score), reverse=True)
+    return FactorSnapshot(
+        as_of_date=str(dt.date()),
+        breadth_above_ma20_pct=round(above20 * 100, 1),
+        breadth_above_ma50_pct=round(above50 * 100, 1),
+        breadth_composite_pct=round(breadth * 100, 1),
+        market_regime=regime,
+        rankings=rows,
+    )
