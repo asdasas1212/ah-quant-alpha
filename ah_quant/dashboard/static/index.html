@@ -1,254 +1,690 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A+H 结构化多因子量化模拟盘终端 | AH-Quant-Alpha</title>
+  <title>AH-QUANT · Institutional Multi-Factor Desk</title>
   <style>
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #090a0d;
+      --surface: #101217;
+      --surface-2: #161921;
+      --surface-hover: rgba(255, 255, 255, 0.036);
+      --border: rgba(255, 255, 255, 0.07);
+      --border-strong: rgba(255, 255, 255, 0.145);
+      --ink: #f3f4f6;
+      --ink-2: #a8b1c0;
+      --ink-3: #7f8a9c;
+      --gold: #e5c07b;
+      --gold-soft: rgba(229, 192, 123, 0.13);
+      --up: #ef4444;
+      --up-soft: rgba(239, 68, 68, 0.125);
+      --down: #10b981;
+      --down-soft: rgba(16, 185, 129, 0.125);
+      --amber: #eab308;
+      --amber-soft: rgba(234, 179, 8, 0.135);
+      --indigo: #818cf8;
+      --grid-line: rgba(255, 255, 255, 0.048);
+      --zero-line: rgba(255, 255, 255, 0.15);
+      --crosshair: rgba(255, 255, 255, 0.28);
+      --header-bg: rgba(9, 10, 13, 0.86);
+      --pill-active: #1d212c;
+      --shadow: inset 0 1px 0 rgba(255, 255, 255, 0.038);
+    }
+
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: #f5f4f0;
+      --surface: #ffffff;
+      --surface-2: #f0efe9;
+      --surface-hover: rgba(15, 23, 42, 0.03);
+      --border: rgba(15, 23, 42, 0.085);
+      --border-strong: rgba(15, 23, 42, 0.18);
+      --ink: #111827;
+      --ink-2: #4b5563;
+      --ink-3: #6b7280;
+      --gold: #9a6700;
+      --gold-soft: rgba(154, 103, 0, 0.105);
+      --up: #d92d20;
+      --up-soft: rgba(217, 45, 32, 0.095);
+      --down: #079455;
+      --down-soft: rgba(7, 148, 85, 0.095);
+      --amber: #b54708;
+      --amber-soft: rgba(181, 71, 8, 0.105);
+      --indigo: #4f46e5;
+      --grid-line: rgba(15, 23, 42, 0.055);
+      --zero-line: rgba(15, 23, 42, 0.16);
+      --crosshair: rgba(15, 23, 42, 0.28);
+      --header-bg: rgba(245, 244, 240, 0.88);
+      --pill-active: #ffffff;
+      --shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+    }
+
     :root {
-      --bg: #0b0f17;
-      --panel: #131a27;
-      --panel-2: #192233;
-      --border: #25324a;
-      --text: #e6edf7;
-      --muted: #8b9bb4;
-      --accent: #3b82f6;
-      --up: #ef4444;       /* A股/港股习惯：红涨 */
-      --down: #10b981;     /* A股/港股习惯：绿跌 */
-      --amber: #f59e0b;
-      --purple: #8b5cf6;
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", sans-serif;
+      --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "PingFang SC", sans-serif;
+      --font-mono: "JetBrains Mono", "SF Mono", "Menlo", "Monaco", ui-monospace, monospace;
     }
+
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+    *::-webkit-scrollbar { width: 6px; height: 6px; }
+    *::-webkit-scrollbar-track { background: transparent; }
+    *::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
+
+    html, body {
       background: var(--bg);
-      color: var(--text);
-      line-height: 1.5;
-      padding-bottom: 48px;
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.48;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
     }
-    header {
-      background: linear-gradient(180deg, #131c2e 0%, #0e1420 100%);
+
+    .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.015em;
+    }
+
+    /* ==================== TOP COMMAND HEADER ==================== */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      height: 54px;
+      background: var(--header-bg);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
       border-bottom: 1px solid var(--border);
-      padding: 16px 28px;
+      padding: 0 24px;
       display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
       align-items: center;
+      justify-content: space-between;
       gap: 14px;
     }
-    .brand h1 { font-size: 19px; font-weight: 700; letter-spacing: 0.3px; }
-    .brand p { font-size: 12px; color: var(--muted); margin-top: 2px; }
-    .status-strip { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 12px; }
-    .pill {
-      background: var(--panel-2);
+
+    .brand-cluster {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+    .brand-mark {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      background: var(--surface-2);
+      border: 1px solid var(--border-strong);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .brand-mark svg { width: 13px; height: 13px; stroke: var(--gold); }
+    .brand-name {
+      font-family: var(--font-display);
+      font-weight: 600;
+      font-size: 13.5px;
+      letter-spacing: 0.04em;
+      white-space: nowrap;
+    }
+    .brand-sep {
+      width: 1px;
+      height: 14px;
+      background: var(--border-strong);
+      flex-shrink: 0;
+    }
+    .brand-sub {
+      font-size: 12px;
+      color: var(--ink-3);
+      white-space: nowrap;
+    }
+    @media (max-width: 1360px) {
+      .brand-sep, .brand-sub { display: none; }
+    }
+
+    .nav-tabs {
+      display: flex;
+      align-items: center;
+      gap: 3px;
+      background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 999px;
+      padding: 3px;
+      border-radius: 8px;
+      flex-shrink: 0;
+    }
+    .nav-tab {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--ink-2);
+      font-size: 12.5px;
+      font-weight: 500;
       padding: 5px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: color 0.14s, background 0.14s, border-color 0.14s;
+      white-space: nowrap;
+    }
+    .nav-tab:hover { color: var(--ink); }
+    .nav-tab.active {
+      background: var(--pill-active);
+      color: var(--ink);
+      border-color: var(--border-strong);
+      box-shadow: var(--shadow);
+    }
+
+    .telemetry {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--ink-2);
+      flex-shrink: 0;
+    }
+    .tele-item {
       display: inline-flex;
       align-items: center;
       gap: 6px;
+      white-space: nowrap;
     }
-    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
-    .dot.open { background: #10b981; box-shadow: 0 0 8px #10b981; }
-    .dot.closed { background: var(--amber); }
-    .container { max-width: 1440px; margin: 0 auto; padding: 20px 28px; }
-    .tabs {
+    .led {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--ink-3);
+      flex-shrink: 0;
+    }
+    .led.open { background: var(--down); box-shadow: 0 0 8px var(--down); }
+    .led.standby { background: var(--gold); }
+
+    .icon-btn {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--ink-2);
+      height: 29px;
+      padding: 0 10px;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      white-space: nowrap;
+      flex-shrink: 0;
+      cursor: pointer;
+      transition: all 0.14s;
+    }
+    .icon-btn:hover { color: var(--ink); border-color: var(--border-strong); }
+    .icon-btn svg { width: 12.5px; height: 12.5px; flex-shrink: 0; }
+
+    /* ==================== WORKSPACE SHELL ==================== */
+    .shell {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 20px 24px 56px;
+    }
+    .view-pane { display: none; }
+    .view-pane.active { display: block; animation: fadeIn 0.15s ease-out; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(2px); } to { opacity: 1; transform: translateY(0); } }
+
+    .context-bar {
       display: flex;
       flex-wrap: wrap;
-      gap: 8px;
-      border-bottom: 1px solid var(--border);
-      padding-bottom: 12px;
-      margin-bottom: 20px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
     }
-    .tab-btn {
-      background: var(--panel);
-      color: var(--muted);
+    .seg-control {
+      display: inline-flex;
+      flex-wrap: wrap;
+      background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 9px 16px;
-      font-size: 13px;
-      font-weight: 600;
+      padding: 3px;
+      gap: 3px;
+    }
+    .seg-option {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--ink-2);
+      padding: 5px 12px;
+      border-radius: 6px;
+      font-size: 12.5px;
+      font-weight: 500;
       cursor: pointer;
-      transition: all 0.15s;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      white-space: nowrap;
+      transition: all 0.14s;
     }
-    .tab-btn:hover { color: var(--text); border-color: #3b4f73; }
-    .tab-btn.active {
-      background: var(--accent);
-      color: #fff;
-      border-color: var(--accent);
+    .seg-option:hover { color: var(--ink); }
+    .seg-option.active {
+      background: var(--pill-active);
+      color: var(--ink);
+      border-color: var(--border-strong);
+      box-shadow: var(--shadow);
     }
-    .tab-pane { display: none; }
-    .tab-pane.active { display: block; }
-    .switcher-bar {
-      background: var(--panel);
+    .context-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--ink-3);
+    }
+    .tag-outline {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      color: var(--ink-2);
+      white-space: nowrap;
+    }
+
+    /* ==================== UNIFIED METRIC STRIP ==================== */
+    .metric-strip {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 12px 16px;
+      box-shadow: var(--shadow);
       margin-bottom: 18px;
+      overflow: hidden;
+    }
+    .metric-cell {
+      padding: 15px 18px;
+      border-right: 1px solid var(--border);
+      min-width: 0;
+    }
+    .metric-cell:last-child { border-right: none; }
+    .metric-label {
+      font-size: 11px;
+      letter-spacing: 0.04em;
+      color: var(--ink-3);
+      font-weight: 500;
+    }
+    .metric-value {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+      margin-top: 5px;
+      color: var(--ink);
+    }
+    .metric-foot {
+      font-size: 11.5px;
+      color: var(--ink-3);
+      margin-top: 5px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .deploy-bar {
+      height: 4px;
+      width: 100%;
+      background: var(--surface-2);
+      border-radius: 2px;
+      overflow: hidden;
+      display: flex;
+      margin-top: 7px;
+    }
+    .deploy-seg-pos { background: var(--gold); height: 100%; }
+    .deploy-seg-ord { background: var(--amber); height: 100%; opacity: 0.65; }
+
+    /* ==================== PANELS & BENTO GRID ==================== */
+    .stage-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 2.2fr) minmax(305px, 1fr);
+      gap: 18px;
+      margin-bottom: 18px;
+    }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      box-shadow: var(--shadow);
+      padding: 18px 20px;
+      margin-bottom: 18px;
+      min-width: 0;
+    }
+    .stage-grid > .panel { margin-bottom: 0; }
+
+    .panel-head {
       display: flex;
       flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    .panel-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+    }
+    .panel-subtitle {
+      font-size: 12px;
+      color: var(--ink-3);
+      margin-top: 2px;
+    }
+
+    .chart-readout {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 14px;
+      font-size: 12px;
+      padding: 7px 11px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      margin-bottom: 10px;
+    }
+    .readout-kv { display: inline-flex; align-items: center; gap: 5px; }
+    .readout-k { color: var(--ink-3); font-size: 11.5px; }
+    .swatch { width: 8px; height: 8px; border-radius: 2px; display: inline-block; flex-shrink: 0; }
+
+    .canvas-box { position: relative; width: 100%; }
+    canvas.retina-canvas { width: 100%; display: block; cursor: crosshair; }
+
+    /* ==================== ALLOCATION DONUT & BARS ==================== */
+    .alloc-layout { display: flex; flex-direction: column; gap: 14px; }
+    .donut-row { display: flex; align-items: center; gap: 16px; padding: 4px 0; }
+    .donut-svg { width: 100px; height: 100px; flex-shrink: 0; }
+    .donut-summary { min-width: 0; }
+    .donut-big { font-size: 17px; font-weight: 600; }
+    .donut-caption { font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
+
+    .alloc-list { display: flex; flex-direction: column; gap: 8px; }
+    .alloc-item {
+      padding: 8px 10px;
+      border-radius: 7px;
+      background: var(--surface-2);
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: border-color 0.14s;
+    }
+    .alloc-item:hover, .alloc-item.selected { border-color: var(--gold); }
+    .alloc-top {
+      display: flex;
       justify-content: space-between;
       align-items: center;
-      gap: 12px;
+      font-size: 12px;
+      margin-bottom: 5px;
+      gap: 6px;
     }
-    .seg-group { display: flex; gap: 8px; flex-wrap: wrap; }
-    .seg-btn {
-      background: var(--panel-2);
-      color: var(--muted);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 7px 14px;
-      font-size: 12.5px;
-      cursor: pointer;
-      font-weight: 600;
+    .alloc-bar-track { height: 3px; background: var(--border); border-radius: 2px; overflow: hidden; }
+    .alloc-bar-fill { height: 100%; border-radius: 2px; }
+
+    /* ==================== COMPACT ZERO-OVERFLOW TABLES ==================== */
+    .table-scroll { overflow-x: auto; }
+    table.quant-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
     }
-    .seg-btn.active { background: #1e3a8a; color: #fff; border-color: #3b82f6; }
-    .action-btn {
-      background: #2563eb;
-      color: #fff;
-      border: none;
-      border-radius: 6px;
-      padding: 7px 14px;
-      font-size: 12.5px;
-      font-weight: 600;
-      cursor: pointer;
+    .quant-table th {
+      font-size: 11px;
+      font-weight: 500;
+      letter-spacing: 0.02em;
+      color: var(--ink-3);
+      padding: 8px 8px;
+      border-bottom: 1px solid var(--border-strong);
+      text-align: left;
+      white-space: nowrap;
     }
-    .action-btn.secondary { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); }
-    .action-btn:hover { opacity: 0.92; }
-    .kpi-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
-      gap: 14px;
-      margin-bottom: 20px;
+    .quant-table td {
+      padding: 9px 8px;
+      border-bottom: 1px solid var(--border);
+      color: var(--ink);
+      white-space: nowrap;
+      vertical-align: middle;
     }
-    .kpi-card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 15px 18px;
+    .quant-table tbody tr { transition: background 0.1s; }
+    .quant-table tbody tr.clickable { cursor: pointer; }
+    .quant-table tbody tr:hover td { background: var(--surface-hover); }
+    .quant-table tbody tr.row-highlight td { background: var(--gold-soft); }
+    .quant-table th.num, .quant-table td.num {
+      text-align: right;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
     }
-    .kpi-label { font-size: 12px; color: var(--muted); }
-    .kpi-val { font-size: 22px; font-weight: 700; margin-top: 5px; font-variant-numeric: tabular-nums; }
-    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+
+    .sym-cell { display: inline-flex; align-items: baseline; gap: 7px; }
+    .sym-sub { font-size: 11px; color: var(--ink-3); display: block; margin-top: 1px; }
+
+    /* ==================== SEMANTIC PILLS & COLORS ==================== */
     .up { color: var(--up) !important; }
     .down { color: var(--down) !important; }
-    .amber { color: var(--amber) !important; }
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 18px 20px;
-      margin-bottom: 20px;
-    }
-    .card-header {
-      display: flex;
-      justify-content: space-between;
+    .gold { color: var(--gold) !important; }
+    .muted { color: var(--ink-3) !important; }
+    .ink2 { color: var(--ink-2) !important; }
+
+    .chip {
+      display: inline-flex;
       align-items: center;
-      margin-bottom: 14px;
-      flex-wrap: wrap;
-      gap: 8px;
-    }
-    .card-title { font-size: 15px; font-weight: 700; }
-    .card-note { font-size: 12px; color: var(--muted); }
-    .table-wrap { overflow-x: auto; }
-    table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
-    th, td { padding: 10px 10px; text-align: left; border-bottom: 1px solid #1e293b; white-space: nowrap; }
-    th { color: var(--muted); font-weight: 600; background: #101723; }
-    tr:hover td { background: rgba(59, 130, 246, 0.05); }
-    .badge {
-      display: inline-block;
       padding: 2px 7px;
       border-radius: 4px;
       font-size: 11px;
-      font-weight: 600;
+      font-weight: 500;
+      font-family: var(--font-mono);
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
-    .badge.cn { background: rgba(239, 68, 68, 0.16); color: #fca5a5; }
-    .badge.hk { background: rgba(139, 92, 246, 0.18); color: #c4b5fd; }
-    .badge.buy { background: rgba(239, 68, 68, 0.18); color: #f87171; }
-    .badge.sell { background: rgba(16, 185, 129, 0.18); color: #34d399; }
-    .badge.pending { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
-    .badge.filled { background: rgba(59, 130, 246, 0.18); color: #93c5fd; }
-    .badge.qual { background: rgba(239, 68, 68, 0.18); color: #fca5a5; }
-    canvas { width: 100%; height: 320px; display: block; }
-    .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; margin-bottom: 10px; }
-    .legend-item { display: inline-flex; align-items: center; gap: 6px; }
-    .legend-box { width: 12px; height: 3px; border-radius: 2px; }
-    .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
-    @media (max-width: 1024px) { .two-col { grid-template-columns: 1fr; } }
-    .guide-list { list-style: none; margin-top: 10px; font-size: 12.5px; color: var(--muted); }
-    .guide-list li { padding: 5px 0; }
+    .chip-up { background: var(--up-soft); color: var(--up); }
+    .chip-down { background: var(--down-soft); color: var(--down); }
+    .chip-amber { background: var(--amber-soft); color: var(--amber); }
+    .chip-gold { background: var(--gold-soft); color: var(--gold); }
+    .chip-neutral { background: var(--surface-2); color: var(--ink-2); border: 1px solid var(--border); }
+
+    .btn-primary {
+      background: var(--ink);
+      color: var(--bg);
+      border: 1px solid var(--ink);
+      height: 29px;
+      padding: 0 13px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: opacity 0.14s;
+    }
+    .btn-primary:hover { opacity: 0.88; }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+    }
+
+    .gateway-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px 18px;
+    }
+    .gateway-list {
+      list-style: none;
+      margin-top: 10px;
+      font-size: 12px;
+      color: var(--ink-2);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    @media (max-width: 1080px) {
+      .metric-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .metric-cell { border-bottom: 1px solid var(--border); }
+      .stage-grid, .two-col { grid-template-columns: 1fr; }
+      .topbar { height: auto; padding: 10px 16px; flex-wrap: wrap; }
+      .shell { padding: 16px 16px 44px; }
+    }
   </style>
 </head>
 <body>
-  <header>
-    <div class="brand">
-      <h1>AH-Quant-Alpha · A股+港股结构化多因子模拟盘终端</h1>
-      <p>策略内核：多周期风险调整动量 + 趋势效率ER + 跨市场赛道上限 + 18%目标波动率控仓 + ATR吊灯移动止损</p>
+  <!-- ==================== TOP COMMAND BAR ==================== -->
+  <header class="topbar">
+    <div class="brand-cluster">
+      <div class="brand-mark">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="3 17 9 11 13 15 21 7"></polyline>
+          <polyline points="15 7 21 7 21 13"></polyline>
+        </svg>
+      </div>
+      <span class="brand-name">AH-QUANT</span>
+      <span class="brand-sep"></span>
+      <span class="brand-sub">A+H Structural Multi-Factor Alpha</span>
     </div>
-    <div class="status-strip">
-      <span class="pill"><span id="dot-cn" class="dot closed"></span><span id="txt-cn">A股: 检测中</span></span>
-      <span class="pill"><span id="dot-hk" class="dot closed"></span><span id="txt-hk">港股: 检测中</span></span>
-      <span class="pill">汇率 HKDCNY: <strong id="txt-fx">--</strong></span>
-      <span class="pill">市场状态: <strong id="txt-regime" class="amber">--</strong></span>
-      <span class="pill">守护进程: <strong id="txt-daemon" style="color:#38bdf8">RUNNING</strong></span>
+
+    <nav class="nav-tabs">
+      <button class="nav-tab active" onclick="switchView('desk', this)">实盘模拟与委托</button>
+      <button class="nav-tab" onclick="switchView('research', this)">三年实证与盲测</button>
+      <button class="nav-tab" onclick="switchView('screener', this)">多因子选股雷达</button>
+      <button class="nav-tab" onclick="switchView('replay', this)">行情回放与网关</button>
+    </nav>
+
+    <div class="telemetry">
+      <span class="tele-item"><span id="led-cn" class="led standby"></span><span id="lbl-cn">沪深 休市</span></span>
+      <span class="tele-item"><span id="led-hk" class="led standby"></span><span id="lbl-hk">港股 休市</span></span>
+      <span class="tele-item">HKD/CNY <strong id="lbl-fx" class="mono" style="color:var(--ink)">0.8520</strong></span>
+      <button class="icon-btn" onclick="triggerSync()" title="同步最新实时行情与券商状态">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+          <path d="M3 3v5h5"></path>
+          <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+          <path d="M16 16h5v5"></path>
+        </svg>
+        <span>同步</span>
+      </button>
+      <button class="icon-btn" onclick="toggleTheme()" id="btn-theme" title="切换深色碳黑 / 浅色纸本主题">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="4"></circle>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+        </svg>
+        <span id="lbl-theme">浅色</span>
+      </button>
     </div>
   </header>
 
-  <div class="container">
-    <div class="tabs">
-      <button class="tab-btn active" onclick="switchTab('paper', this)">1. 模拟盘实况与挂单监控</button>
-      <button class="tab-btn" onclick="switchTab('research', this)">2. 近3年(2024-2026)探索与样本外盲测报告</button>
-      <button class="tab-btn" onclick="switchTab('signals', this)">3. 多因子实时选股雷达 (22只A+H核心池)</button>
-      <button class="tab-btn" onclick="switchTab('replay', this)">4. 周六休市回放撮合沙盒 & 官方券商网关</button>
-    </div>
-
-    <!-- ==================== TAB 1: LIVE PAPER TRADING ==================== -->
-    <div id="pane-paper" class="tab-pane active">
-      <div class="switcher-bar">
-        <div class="seg-group">
-          <button id="btn-acc-lp" class="seg-btn active" onclick="selectAccount('longport_paper')">
-            🏛️ 长桥证券官方模拟盘 (LongPort Official · 已直连 lb_papertrading)
+  <main class="shell">
+    <!-- ==================== VIEW 1: EXECUTION DESK ==================== -->
+    <section id="view-desk" class="view-pane active">
+      <div class="context-bar">
+        <div class="seg-control">
+          <button id="seg-lp" class="seg-option active" onclick="selectAccount('longport_paper')">
+            <span class="led open"></span>
+            <span>长桥官方模拟盘 · lb_papertrading</span>
           </button>
-          <button id="btn-acc-wf" class="seg-btn" onclick="selectAccount('walkforward_90d')">
-            近90交易日实盘级走步模拟账本 (含逐日真实持仓/T+1/税费与净值)
+          <button id="seg-wf" class="seg-option" onclick="selectAccount('walkforward_90d')">
+            <span>近90交易日走步验证账本</span>
           </button>
-          <button id="btn-acc-live" class="seg-btn" onclick="selectAccount('live_paper')">
-            本地全新¥100万模拟账本
+          <button id="seg-live" class="seg-option" onclick="selectAccount('live_paper')">
+            <span>本地百万基准账本</span>
           </button>
         </div>
-        <div>
-          <button class="action-btn secondary" onclick="refreshCurrentAccount()">刷新实时行情与挂单</button>
+        <div class="context-meta">
+          <span class="tag-outline mono" id="tag-regime">REGIME · STRUCTURAL_ROTATION</span>
+          <span class="tag-outline mono" id="tag-broker-channel">CHANNEL · lb_papertrading (OFFICIAL)</span>
         </div>
       </div>
 
-      <div class="kpi-grid" id="paper-kpis"></div>
+      <div class="metric-strip" id="desk-metrics"></div>
 
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <div class="card-title">模拟盘账户净值收益率曲线 vs A+H双市场基准 (50%沪深300 + 50%盈富基金)</div>
-            <div class="card-note">已扣除 A股/港股佣金、印花税、过户征费、冲击滑点并按实时汇率折算人民币净值（红涨绿跌）</div>
+      <div class="stage-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <div class="panel-title" id="nav-panel-title">组合累计净值与水下回撤轨迹</div>
+              <div class="panel-subtitle" id="nav-panel-sub">已扣除双市场真实佣金、印花税、征费及冲击滑点 · 移动鼠标检视逐日超额收益</div>
+            </div>
+            <div class="seg-control" id="range-selector">
+              <button class="seg-option" onclick="setNavRange(30, this)">1M</button>
+              <button class="seg-option" onclick="setNavRange(60, this)">3M</button>
+              <button class="seg-option active" onclick="setNavRange(0, this)">ALL</button>
+            </div>
+          </div>
+          <div class="chart-readout mono" id="nav-readout">
+            <span class="readout-kv"><span class="readout-k">日期</span><strong id="ro-date">--</strong></span>
+            <span class="readout-kv"><span class="swatch" style="background:var(--gold)"></span><span class="readout-k">策略净值</span><strong id="ro-strat">--</strong></span>
+            <span class="readout-kv"><span class="swatch" style="background:#64748b"></span><span class="readout-k">A+H基准</span><strong id="ro-bench">--</strong></span>
+            <span class="readout-kv"><span class="readout-k">超额 Alpha</span><strong id="ro-alpha">--</strong></span>
+            <span class="readout-kv"><span class="readout-k">水下回撤</span><strong id="ro-dd" class="down">--</strong></span>
+          </div>
+          <div class="canvas-box">
+            <canvas id="canvas-desk-nav" class="retina-canvas" style="height:315px"></canvas>
           </div>
         </div>
-        <div class="legend">
-          <span class="legend-item"><span class="legend-box" style="background:#ef4444"></span>模拟盘累计收益率 (%)</span>
-          <span class="legend-item"><span class="legend-box" style="background:#64748b"></span>50%沪深300 + 50%恒指基准 (%)</span>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <div class="panel-title">目标资产配置结构</div>
+              <div class="panel-subtitle">点击任意标的检视下方日K线与ATR止损结构</div>
+            </div>
+          </div>
+          <div class="alloc-layout" id="alloc-container"></div>
         </div>
-        <canvas id="canvas-paper-nav" width="1360" height="300"></canvas>
       </div>
 
-      <div class="card">
-        <div class="card-header">
-          <div class="card-title">当前模拟盘持仓明细 (含 A股 T+1 冻结状态 & ATR吊灯止损线)</div>
-          <div class="card-note" id="pos-note"></div>
+      <!-- Interactive Technical Structure & Candlestick Inspector -->
+      <div class="panel" id="kline-panel">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title" id="kline-title">标的日K线与多因子风控结构检视</div>
+            <div class="panel-subtitle">空心阳线 / 实心阴线 (红涨绿跌) · 金线 MA20 · 紫线 MA50 · 虚线 ATR-14 吊灯移动止损位</div>
+          </div>
+          <div class="context-meta mono" id="kline-badge-meta"></div>
         </div>
-        <div class="table-wrap">
-          <table>
+        <div class="chart-readout mono" id="kline-readout">
+          <span class="readout-kv"><span class="readout-k">日期</span><strong id="kr-date">--</strong></span>
+          <span class="readout-kv"><span class="readout-k">开</span><span id="kr-o">--</span></span>
+          <span class="readout-kv"><span class="readout-k">高</span><span id="kr-h">--</span></span>
+          <span class="readout-kv"><span class="readout-k">低</span><span id="kr-l">--</span></span>
+          <span class="readout-kv"><span class="readout-k">收</span><strong id="kr-c">--</strong></span>
+          <span class="readout-kv"><span class="swatch" style="background:var(--gold)"></span><span class="readout-k">MA20</span><span id="kr-ma20">--</span></span>
+          <span class="readout-kv"><span class="swatch" style="background:var(--indigo)"></span><span class="readout-k">MA50</span><span id="kr-ma50">--</span></span>
+          <span class="readout-kv"><span class="swatch" style="background:var(--up)"></span><span class="readout-k">实时吊灯止损</span><span id="kr-stop">--</span></span>
+          <span class="readout-kv"><span class="readout-k">RSI14</span><span id="kr-rsi">--</span></span>
+        </div>
+        <div class="canvas-box">
+          <canvas id="canvas-kline" class="retina-canvas" style="height:290px"></canvas>
+        </div>
+      </div>
+
+      <!-- Holdings Table -->
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">持仓头寸簿 (Positions Ledger)</div>
+            <div class="panel-subtitle">严格追踪 A股 T+1 交割锁定股数、实时港元折算市值与动态跟踪 ATR 吊灯止损位</div>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="quant-table">
             <thead>
               <tr>
-                <th>代码</th><th>名称</th><th>市场</th><th>总持仓(股)</th><th>可卖/T+1冻结</th>
-                <th>持仓均价</th><th>最新现价</th><th>市值(CNY)</th><th>仓位权重</th>
-                <th>浮动盈亏(CNY)</th><th>盈亏比例</th><th>ATR吊灯止损价</th>
+                <th>证券标的</th>
+                <th>市场</th>
+                <th class="num">持仓股数</th>
+                <th class="num">可卖 / T+1冻</th>
+                <th class="num">成本均价</th>
+                <th class="num">最新市价</th>
+                <th class="num">市值 (CNY)</th>
+                <th class="num">仓位权重</th>
+                <th class="num">浮动盈亏 (CNY)</th>
+                <th class="num">收益率</th>
+                <th class="num">实时吊灯止损</th>
               </tr>
             </thead>
             <tbody id="tbody-positions"></tbody>
@@ -256,51 +692,75 @@
         </div>
       </div>
 
-      <div class="card">
-        <div class="card-header">
-          <div class="card-title">预约挂单 (PENDING_OPEN) 与历史撮合成交流水</div>
-          <div class="card-note">非交易时段生成的预埋委托单将在下个交易日 09:30 开盘由后台守护进程自动扫单成交</div>
+      <!-- Order Blotter -->
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">委托指令与成交流水簿 (Execution Blotter)</div>
+            <div class="panel-subtitle">包含长桥官方模拟盘已提交待报单 (NotReported) 及历史逐笔税费明细</div>
+          </div>
         </div>
-        <div class="table-wrap">
-          <table>
+        <div class="table-scroll">
+          <table class="quant-table">
             <thead>
               <tr>
-                <th>状态</th><th>日期</th><th>代码</th><th>名称</th><th>市场</th><th>方向</th>
-                <th>委托股数</th><th>成交/参考价</th><th>佣金</th><th>印花税</th><th>总费用(CNY)</th>
-                <th>资金变动(CNY)</th><th>策略触发原因</th>
+                <th>状态</th>
+                <th>日期</th>
+                <th>证券标的</th>
+                <th>方向</th>
+                <th class="num">委托股数</th>
+                <th class="num">委托/成交价</th>
+                <th class="num">总摩擦(CNY)</th>
+                <th class="num">净资金变动(CNY)</th>
+                <th>官方单号与策略归因</th>
               </tr>
             </thead>
             <tbody id="tbody-orders"></tbody>
           </table>
         </div>
       </div>
-    </div>
+    </section>
 
-    <!-- ==================== TAB 2: 3-YEAR EMPIRICAL RESEARCH ==================== -->
-    <div id="pane-research" class="tab-pane">
-      <div class="card">
-        <div class="card-header">
+    <!-- ==================== VIEW 2: 3-YEAR EMPIRICAL RESEARCH ==================== -->
+    <section id="view-research" class="view-pane">
+      <div class="panel">
+        <div class="panel-head">
           <div>
-            <div class="card-title">2024.01 – 2026.12 近3年 A股+港股 真实数据多策略实证对比 (初始 ¥1,000,000 整手撮合)</div>
-            <div class="card-note">垂直虚线右侧 (2025-07-01 至 2026-12-25) 为严格样本外盲测区间（涵盖2025结构牛与2026双市场熊市回撤考验）</div>
+            <div class="panel-title">2024.01 – 2026.12 近三年 A股+港股 六大策略家族实证净值对比</div>
+            <div class="panel-subtitle">初始本金 ¥1,000,000 整手次日开盘价撮合 · 虚线右侧 (2025-07-01 起) 为 1.5 年严格样本外盲测期</div>
           </div>
         </div>
-        <div class="legend" id="research-legend"></div>
-        <canvas id="canvas-research" width="1360" height="340"></canvas>
+        <div class="chart-readout mono" id="research-readout"></div>
+        <div class="canvas-box">
+          <canvas id="canvas-research" class="retina-canvas" style="height:365px"></canvas>
+        </div>
       </div>
 
-      <div class="card">
-        <div class="card-header">
-          <div class="card-title">6大量化策略家族全周期与样本外盲测绩效矩阵</div>
-          <div class="card-note">严格执行 T日收盘出信号 -> T+1日开盘价整手成交 + 印花税/佣金/滑点</div>
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">全周期与样本外盲测绩效归因矩阵</div>
+            <div class="panel-subtitle">重点考察 2026 年双市场指数下跌逾 -13% 背景下的样本外夏普比率与回撤控制能力</div>
+          </div>
         </div>
-        <div class="table-wrap">
-          <table>
+        <div class="table-scroll">
+          <table class="quant-table">
             <thead>
               <tr>
-                <th>策略名称</th><th>3年总收益</th><th>年化CAGR</th><th>夏普比率</th><th>索提诺</th>
-                <th>最大回撤</th><th>卡玛比率</th><th>样本内夏普(24-25H1)</th><th>样本外夏普(25H2-26)</th>
-                <th>2024年</th><th>2025年</th><th>2026年(熊市检验)</th><th>3年交易笔数</th>
+                <th>策略体系</th>
+                <th class="num">三年收益</th>
+                <th class="num">年化</th>
+                <th class="num">夏普</th>
+                <th class="num">索提诺</th>
+                <th class="num">最大回撤</th>
+                <th class="num">卡玛</th>
+                <th class="num">样本内夏普</th>
+                <th class="num">样本外夏普</th>
+                <th class="num">样本外收益</th>
+                <th class="num">2024年</th>
+                <th class="num">2025年</th>
+                <th class="num">2026年</th>
+                <th class="num">笔数</th>
               </tr>
             </thead>
             <tbody id="tbody-research"></tbody>
@@ -308,504 +768,1124 @@
         </div>
       </div>
 
-      <div class="card">
-        <div class="card-header">
-          <div class="card-title">主策略 (AH-Structural-Alpha) 2024–2026 月度净收益热力表 (%)</div>
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">主策略 (AH-Structural-Alpha) 月度净收益矩阵 (%)</div>
+            <div class="panel-subtitle">2024 / 2025 / 2026 连续三个完整日历年度均录得正收益</div>
+          </div>
         </div>
-        <div class="table-wrap">
-          <table>
+        <div class="table-scroll">
+          <table class="quant-table">
             <thead>
               <tr>
-                <th>年份</th><th>1月</th><th>2月</th><th>3月</th><th>4月</th><th>5月</th><th>6月</th>
-                <th>7月</th><th>8月</th><th>9月</th><th>10月</th><th>11月</th><th>12月</th>
+                <th>年度</th>
+                <th class="num">1月</th><th class="num">2月</th><th class="num">3月</th><th class="num">4月</th>
+                <th class="num">5月</th><th class="num">6月</th><th class="num">7月</th><th class="num">8月</th>
+                <th class="num">9月</th><th class="num">10月</th><th class="num">11月</th><th class="num">12月</th>
+                <th class="num">年度复合</th>
               </tr>
             </thead>
             <tbody id="tbody-monthly"></tbody>
           </table>
         </div>
       </div>
-    </div>
+    </section>
 
-    <!-- ==================== TAB 3: LIVE MULTI-FACTOR RADAR ==================== -->
-    <div id="pane-signals" class="tab-pane">
-      <div class="card">
-        <div class="card-header">
+    <!-- ==================== VIEW 3: MULTI-FACTOR SCREENER ==================== -->
+    <section id="view-screener" class="view-pane">
+      <div class="panel">
+        <div class="panel-head">
           <div>
-            <div class="card-title">最新收盘多因子打分排行榜 (22只 A股+港股 核心资产池)</div>
-            <div class="card-note" id="signal-header-note"></div>
+            <div class="panel-title">A+H 跨市场 22 只核心资产多因子实时评分横截面</div>
+            <div class="panel-subtitle" id="screener-subtitle">点击任意一行可跳转检视该标的日K线与吊灯止损位</div>
           </div>
         </div>
-        <div class="table-wrap">
-          <table>
+        <div class="table-scroll">
+          <table class="quant-table">
             <thead>
               <tr>
-                <th>排名</th><th>状态</th><th>代码</th><th>名称</th><th>市场</th><th>赛道分类</th>
-                <th>综合Alpha分</th><th>现价</th><th>MA20 / MA50</th><th>20日涨跌</th><th>60日涨跌</th>
-                <th>20日波动率</th><th>趋势效率ER</th><th>RSI14</th><th>ATR吊灯止损线</th>
+                <th>序</th>
+                <th>组合状态</th>
+                <th>证券标的</th>
+                <th>市场 · 赛道</th>
+                <th class="num">综合Alpha分</th>
+                <th class="num">最新收盘</th>
+                <th class="num">MA20 / MA50</th>
+                <th class="num">20日动量</th>
+                <th class="num">60日动量</th>
+                <th class="num">年化波动</th>
+                <th class="num">效率 ER</th>
+                <th class="num">RSI-14</th>
+                <th class="num">ATR止损线</th>
               </tr>
             </thead>
             <tbody id="tbody-signals"></tbody>
           </table>
         </div>
       </div>
-    </div>
+    </section>
 
-    <!-- ==================== TAB 4: WEEKEND REPLAY SANDBOX & BROKERS ==================== -->
-    <div id="pane-replay" class="tab-pane">
-      <div class="switcher-bar">
+    <!-- ==================== VIEW 4: REPLAY SANDBOX & GATEWAYS ==================== -->
+    <section id="view-replay" class="view-pane">
+      <div class="context-bar">
         <div>
-          <strong>周六/休市交互式行情回放撮合沙盒</strong>
-          <span style="color:var(--muted);font-size:12px;margin-left:10px" id="replay-date-label">当前回放日期: --</span>
+          <span style="font-weight:600;font-size:14px">休市交互式历史行情逐日撮合沙盒</span>
+          <span class="mono muted" style="margin-left:12px" id="replay-progress-lbl">加载中...</span>
         </div>
-        <div class="seg-group">
-          <button class="action-btn secondary" onclick="replayReset()">重置百万模拟金 (120交易日前)</button>
-          <button class="action-btn" onclick="replayStep(1)">步进 +1 交易日撮合</button>
-          <button class="action-btn" onclick="replayStep(5)">快进 +5 交易日</button>
-          <button id="btn-autoplay" class="action-btn" style="background:#d97706" onclick="toggleAutoPlay()">自动连续回放</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="icon-btn" onclick="replayReset()">重置 ¥1,000,000 (120日前)</button>
+          <button class="icon-btn" onclick="replayStep(1)">步进 +1 交易日</button>
+          <button class="icon-btn" onclick="replayStep(5)">快进 +5 交易日</button>
+          <button class="btn-primary" id="btn-autoplay" onclick="toggleAutoPlay()">自动连续推演</button>
         </div>
       </div>
 
-      <div class="kpi-grid" id="replay-kpis"></div>
+      <div class="metric-strip" id="replay-metrics" style="grid-template-columns:repeat(4,minmax(0,1fr))"></div>
 
-      <div class="card">
-        <div class="card-header">
-          <div class="card-title">沙盒实时动态撮合净值曲线 vs A+H双市场基准</div>
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">沙盒推演净值与水下回撤实时轨迹</div>
+            <div class="panel-subtitle">按因果时序逐日计算收盘信号并于次日开盘整手撮合</div>
+          </div>
         </div>
-        <canvas id="canvas-replay-nav" width="1360" height="260"></canvas>
+        <div class="chart-readout mono" id="replay-readout">
+          <span class="readout-kv"><span class="swatch" style="background:var(--gold)"></span><span class="readout-k">沙盒累计净收益</span></span>
+          <span class="readout-kv"><span class="swatch" style="background:#64748b"></span><span class="readout-k">50%沪深300+50%恒指基准</span></span>
+          <span class="readout-kv"><span class="swatch" style="background:var(--down)"></span><span class="readout-k">水下回撤子图</span></span>
+        </div>
+        <div class="canvas-box">
+          <canvas id="canvas-replay" class="retina-canvas" style="height:280px"></canvas>
+        </div>
       </div>
 
-      <div class="two-col">
-        <div class="card">
-          <div class="card-header"><div class="card-title">沙盒当前持仓</div></div>
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>代码</th><th>名称</th><th>股数</th><th>现价</th><th>市值(CNY)</th><th>盈亏%</th></tr></thead>
+      <div class="two-col" style="margin-bottom:18px">
+        <div class="panel" style="margin-bottom:0">
+          <div class="panel-head"><div class="panel-title">沙盒当前持仓</div></div>
+          <div class="table-scroll">
+            <table class="quant-table">
+              <thead><tr><th>代码</th><th>名称</th><th class="num">持仓股数</th><th class="num">市价</th><th class="num">市值(CNY)</th><th class="num">浮盈%</th></tr></thead>
               <tbody id="tbody-replay-pos"></tbody>
             </table>
           </div>
         </div>
-        <div class="card">
-          <div class="card-header"><div class="card-title">沙盒最新撮合成交流水</div></div>
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>日期</th><th>代码</th><th>方向</th><th>股数</th><th>成交价</th><th>税费(CNY)</th></tr></thead>
+        <div class="panel" style="margin-bottom:0">
+          <div class="panel-head"><div class="panel-title">沙盒最近撮合记录</div></div>
+          <div class="table-scroll">
+            <table class="quant-table">
+              <thead><tr><th>日期</th><th>代码</th><th>方向</th><th class="num">股数</th><th class="num">成交价</th><th class="num">摩擦(CNY)</th></tr></thead>
               <tbody id="tbody-replay-orders"></tbody>
             </table>
           </div>
         </div>
       </div>
 
-      <div class="card">
-        <div class="card-header">
-          <div class="card-title">券商官方模拟盘直连网关状态诊断 (富途牛牛 OpenD / 长桥证券 LongPort)</div>
-          <div class="card-note">已内置标准适配器代码，完成手机号实名登录后改一行配置即可切换至官方券商模拟账户</div>
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">券商官方模拟盘网关状态诊断</div>
+            <div class="panel-subtitle">长桥 OpenAPI 与富途 OpenD 模拟通道连接健康度与实盘隔离校验</div>
+          </div>
         </div>
-        <div id="broker-cards" class="two-col"></div>
+        <div class="two-col" id="gateway-cards"></div>
       </div>
-    </div>
-  </div>
+    </section>
+  </main>
 
   <script>
+    /* ==================== STATE & THEME ==================== */
     let currentAccount = 'longport_paper';
+    let currentView = 'desk';
+    let navRangeDays = 0;
+    let cachedOverview = null;
+    let cachedResearch = null;
+    let cachedKline = null;
+    let cachedReplay = null;
+    let selectedSymbol = '3968.HK';
     let autoPlayTimer = null;
 
-    function fmtMoney(v) {
-      const n = Number(v || 0);
-      return '¥' + n.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    }
-    function fmtPct(v) {
-      const n = Number(v || 0);
-      return (n >= 0 ? '+' : '') + n.toFixed(2) + '%';
-    }
-    function clsPnl(v) {
-      const n = Number(v || 0);
-      return n > 0.0001 ? 'up' : (n < -0.0001 ? 'down' : '');
+    const ALLOC_COLORS = ['#e5c07b', '#818cf8', '#38bdf8', '#34d399', '#64748b'];
+
+    function cssVar(name) {
+      return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
     }
 
-    function switchTab(name, btn) {
-      document.querySelectorAll('.tab-pane').forEach(el => el.classList.remove('active'));
-      document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
-      document.getElementById('pane-' + name).classList.add('active');
-      btn.classList.add('active');
-      if (name === 'research') loadResearch();
-      if (name === 'signals') loadSignals();
-      if (name === 'replay') { loadReplayStatus(); loadBrokers(); }
+    function toggleTheme() {
+      const root = document.documentElement;
+      const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      document.getElementById('lbl-theme').textContent = next === 'dark' ? '浅色' : '深色';
+      redrawAllCanvases();
+    }
+
+    function fmtMoney(v, symbol = '¥') {
+      const n = Number(v || 0);
+      const sign = n < 0 ? '-' : '';
+      return sign + symbol + Math.abs(n).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+    function fmtSignedMoney(v) {
+      const n = Number(v || 0);
+      return (n > 0 ? '+' : '') + fmtMoney(n);
+    }
+    function fmtPct(v) {
+      const raw = Number(v || 0);
+      const n = Math.abs(raw) < 0.005 ? 0 : raw;
+      return (n > 0 ? '+' : '') + n.toFixed(2) + '%';
+    }
+    function pnlClass(v) {
+      const n = Number(v || 0);
+      return n > 0.005 ? 'up' : (n < -0.005 ? 'down' : '');
+    }
+
+    function switchView(view, btn) {
+      currentView = view;
+      document.querySelectorAll('.view-pane').forEach(p => p.classList.remove('active'));
+      document.querySelectorAll('.nav-tab').forEach(b => b.classList.remove('active'));
+      document.getElementById('view-' + view).classList.add('active');
+      if (btn) btn.classList.add('active');
+      requestAnimationFrame(() => {
+        if (view === 'desk') redrawAllCanvases();
+        if (view === 'research') loadResearch();
+        if (view === 'screener') loadScreener();
+        if (view === 'replay') {
+          if (cachedReplay) renderReplay(cachedReplay);
+          loadReplayStatus();
+          loadGateways();
+        }
+      });
     }
 
     function selectAccount(accId) {
       currentAccount = accId;
-      document.getElementById('btn-acc-lp').classList.toggle('active', accId === 'longport_paper');
-      document.getElementById('btn-acc-wf').classList.toggle('active', accId === 'walkforward_90d');
-      document.getElementById('btn-acc-live').classList.toggle('active', accId === 'live_paper');
+      document.getElementById('seg-lp').classList.toggle('active', accId === 'longport_paper');
+      document.getElementById('seg-wf').classList.toggle('active', accId === 'walkforward_90d');
+      document.getElementById('seg-live').classList.toggle('active', accId === 'live_paper');
       loadOverview();
     }
 
-    async function refreshCurrentAccount() {
+    function setNavRange(days, btn) {
+      navRangeDays = days;
+      document.querySelectorAll('#range-selector .seg-option').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      renderDeskNavChart();
+    }
+
+    async function triggerSync() {
       await fetch('/api/sync', { method: 'POST' });
       await loadOverview();
     }
 
+    /* ==================== DATA LOADING: DESK ==================== */
     async function loadOverview() {
       const res = await fetch('/api/overview?account_id=' + currentAccount);
       const data = await res.json();
+      cachedOverview = data;
 
-      document.getElementById('dot-cn').className = 'dot ' + (data.cn_market_open ? 'open' : 'closed');
-      document.getElementById('txt-cn').textContent = 'A股: ' + (data.cn_market_open ? '交易中' : '已休市 (待下个开盘)');
-      document.getElementById('dot-hk').className = 'dot ' + (data.hk_market_open ? 'open' : 'closed');
-      document.getElementById('txt-hk').textContent = '港股: ' + (data.hk_market_open ? '交易中' : '已休市 (待下个开盘)');
-      document.getElementById('txt-fx').textContent = Number(data.fx_hkdcny).toFixed(4);
-      document.getElementById('txt-regime').textContent = (data.heartbeat && data.heartbeat.market_regime) || 'STRUCTURAL_ROTATION';
-      document.getElementById('txt-daemon').textContent = (data.heartbeat && data.heartbeat.daemon_status) || 'RUNNING';
+      document.getElementById('led-cn').className = 'led ' + (data.cn_market_open ? 'open' : 'standby');
+      document.getElementById('lbl-cn').textContent = '沪深 ' + (data.cn_market_open ? '交易中' : '休市');
+      document.getElementById('led-hk').className = 'led ' + (data.hk_market_open ? 'open' : 'standby');
+      document.getElementById('lbl-hk').textContent = '港股 ' + (data.hk_market_open ? '交易中' : '休市');
+      document.getElementById('lbl-fx').textContent = Number(data.fx_hkdcny).toFixed(4);
+
+      const regime = (data.heartbeat && data.heartbeat.market_regime) || 'STRUCTURAL_ROTATION';
+      document.getElementById('tag-regime').textContent = 'REGIME · ' + regime;
+      document.getElementById('tag-broker-channel').textContent =
+        currentAccount === 'longport_paper'
+          ? 'CHANNEL · lb_papertrading (OFFICIAL)'
+          : 'ENGINE · LOCAL SQLITE T+1 SIMULATOR';
 
       const s = data.summary;
-      document.getElementById('paper-kpis').innerHTML = `
-        <div class="kpi-card">
-          <div class="kpi-label">模拟账户总权益 (CNY)</div>
-          <div class="kpi-val">${fmtMoney(s.total_equity_cny)}</div>
-          <div class="kpi-sub">初始本金: ${fmtMoney(s.initial_capital_cny)}</div>
+      const queuedCny = (data.orders || [])
+        .filter(o => o.status === 'PENDING_OPEN' && o.side === 'BUY')
+        .reduce((acc, o) => acc + Math.abs(Number(o.net_cash_delta_cny || 0)), 0);
+      const totEq = Math.max(Number(s.total_equity_cny || 1), 1);
+      const posPct = Math.min(100, (Number(s.positions_value_cny) / totEq) * 100);
+      const ordPct = Math.min(100 - posPct, (queuedCny / totEq) * 100);
+
+      const eqSub = currentAccount === 'longport_paper'
+        ? `折合 HK$${(s.total_equity_cny / data.fx_hkdcny).toLocaleString('zh-CN', {maximumFractionDigits: 0})} 模拟专户`
+        : `初始本金 ${fmtMoney(s.initial_capital_cny)}`;
+
+      document.getElementById('desk-metrics').innerHTML = `
+        <div class="metric-cell">
+          <div class="metric-label">组合净资产 (CNY)</div>
+          <div class="metric-value">${fmtMoney(s.total_equity_cny)}</div>
+          <div class="metric-foot">${eqSub}</div>
         </div>
-        <div class="kpi-card">
-          <div class="kpi-label">累计净盈亏 / 收益率</div>
-          <div class="kpi-val ${clsPnl(s.total_return_pct)}">${fmtPct(s.total_return_pct)}</div>
-          <div class="kpi-sub ${clsPnl(s.total_pnl_cny)}">${s.total_pnl_cny >= 0 ? '+' : ''}${fmtMoney(s.total_pnl_cny)}</div>
+        <div class="metric-cell">
+          <div class="metric-label">累计净收益率</div>
+          <div class="metric-value ${pnlClass(s.total_return_pct)}">${fmtPct(s.total_return_pct)}</div>
+          <div class="metric-foot"><span class="${pnlClass(s.total_pnl_cny)} mono">${fmtSignedMoney(s.total_pnl_cny)}</span><span>净盈亏</span></div>
         </div>
-        <div class="kpi-card">
-          <div class="kpi-label">最新单日盈亏</div>
-          <div class="kpi-val ${clsPnl(s.daily_return_pct)}">${fmtPct(s.daily_return_pct)}</div>
-          <div class="kpi-sub ${clsPnl(s.daily_pnl_cny)}">${s.daily_pnl_cny >= 0 ? '+' : ''}${fmtMoney(s.daily_pnl_cny)}</div>
+        <div class="metric-cell">
+          <div class="metric-label">最大水下回撤</div>
+          <div class="metric-value ${s.max_drawdown_pct < -0.005 ? 'down' : ''}">${fmtPct(s.max_drawdown_pct)}</div>
+          <div class="metric-foot">ATR-14 吊灯止损保护已激活</div>
         </div>
-        <div class="kpi-card">
-          <div class="kpi-label">期间最大回撤</div>
-          <div class="kpi-val down">${fmtPct(s.max_drawdown_pct)}</div>
-          <div class="kpi-sub">含ATR吊灯止损保护</div>
+        <div class="metric-cell">
+          <div class="metric-label">资金部署效率</div>
+          <div class="metric-value">${(posPct + ordPct).toFixed(1)}%</div>
+          <div class="deploy-bar">
+            <div class="deploy-seg-pos" style="width:${posPct}%"></div>
+            <div class="deploy-seg-ord" style="width:${ordPct}%"></div>
+          </div>
+          <div class="metric-foot">已持仓 ${posPct.toFixed(0)}% · 预埋锁定 ${ordPct.toFixed(0)}%</div>
         </div>
-        <div class="kpi-card">
-          <div class="kpi-label">当前持仓市值 / 可用现金</div>
-          <div class="kpi-val">${fmtMoney(s.positions_value_cny)}</div>
-          <div class="kpi-sub">现金: ${fmtMoney(s.cash_cny)} (${s.position_count}只持仓)</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">下个开盘预埋单 / 累计税费</div>
-          <div class="kpi-val amber">${s.pending_order_count} 笔待执行</div>
-          <div class="kpi-sub">累计佣金+印花税: ${fmtMoney(s.cumulative_fees_cny)}</div>
+        <div class="metric-cell">
+          <div class="metric-label">在途委托 / 累计摩擦</div>
+          <div class="metric-value gold">${s.pending_order_count} <span style="font-size:13px;font-weight:500;color:var(--ink-2)">笔待报</span></div>
+          <div class="metric-foot">累计税费 ${fmtMoney(s.cumulative_fees_cny)}</div>
         </div>
       `;
 
-      // Positions table
-      const posBody = document.getElementById('tbody-positions');
-      if (!data.positions.length) {
-        posBody.innerHTML = `<tr><td colspan="12" style="text-align:center;color:var(--muted);padding:22px">
-          当前为全新待建仓现金账户（100% 现金 ¥1,000,000.00），下方已自动生成下周一 09:30 开盘预埋委托单；可点击上方切换「近90交易日实盘级走步模拟账本」查看持续运行持仓效果。
-        </td></tr>`;
+      if (data.is_pre_inception_curve) {
+        document.getElementById('nav-panel-title').textContent = '策略前序90交易日实盘级基准轨迹 (新账户待下周一 09:30 开盘撮合接续)';
+        document.getElementById('nav-panel-sub').textContent = '当前官方模拟账户已完成建仓挂单预埋 · 下图展示本策略截至最新收盘日的因果走步净值与回撤表现';
       } else {
-        posBody.innerHTML = data.positions.map(p => `
-          <tr>
-            <td><strong>${p.symbol}</strong></td>
-            <td>${p.name}</td>
-            <td><span class="badge ${p.market.toLowerCase()}">${p.market}·${p.currency}</span></td>
-            <td>${p.total_qty.toLocaleString()}</td>
-            <td>${p.sellable_qty.toLocaleString()} / ${p.t1_frozen_qty > 0 ? '<span class="amber">T+1冻 ' + p.t1_frozen_qty + '</span>' : '<span style="color:var(--muted)">0</span>'}</td>
-            <td>${p.avg_cost.toFixed(3)}</td>
-            <td>${p.market_price.toFixed(3)}</td>
-            <td>${fmtMoney(p.market_value_cny)}</td>
-            <td>${p.weight_pct.toFixed(1)}%</td>
-            <td class="${clsPnl(p.unrealized_pnl_cny)}">${p.unrealized_pnl_cny >= 0 ? '+' : ''}${fmtMoney(p.unrealized_pnl_cny)}</td>
-            <td class="${clsPnl(p.unrealized_pnl_pct)}">${fmtPct(p.unrealized_pnl_pct)}</td>
-            <td class="amber">${p.stop_price > 0 ? p.stop_price.toFixed(3) : '--'}</td>
-          </tr>
-        `).join('');
+        document.getElementById('nav-panel-title').textContent = '模拟盘账户累计净值与水下回撤轨迹';
+        document.getElementById('nav-panel-sub').textContent = '已扣除 A股/港股佣金、印花税、过户征费及冲击滑点 · 移动鼠标检视逐日超额 Alpha';
       }
 
-      // Orders table
-      document.getElementById('tbody-orders').innerHTML = data.orders.map(o => `
-        <tr>
-          <td><span class="badge ${o.status === 'PENDING_OPEN' ? 'pending' : 'filled'}">${o.status === 'PENDING_OPEN' ? '待开盘执行' : o.status}</span></td>
-          <td>${o.trade_date}</td>
-          <td><strong>${o.symbol}</strong></td>
-          <td>${o.name}</td>
-          <td><span class="badge ${o.market.toLowerCase()}">${o.market}</span></td>
-          <td><span class="badge ${o.side.toLowerCase()}">${o.side === 'BUY' ? '买入' : '卖出'}</span></td>
-          <td>${Number(o.qty).toLocaleString()}</td>
-          <td>${Number(o.fill_price || o.ref_price).toFixed(3)} ${o.currency}</td>
-          <td>${Number(o.commission).toFixed(2)}</td>
-          <td>${Number(o.stamp_duty).toFixed(2)}</td>
-          <td>¥${Number(o.total_fee_cny).toFixed(2)}</td>
-          <td class="${clsPnl(o.net_cash_delta_cny)}">${fmtMoney(o.net_cash_delta_cny)}</td>
-          <td style="color:var(--muted)">${o.reason}</td>
-        </tr>
-      `).join('');
+      renderDeskNavChart();
+      renderAllocationCard(data.allocation || []);
+      renderPositionsTable(data.positions || []);
+      renderOrdersTable(data.orders || []);
 
-      drawDualLineChart(
-        'canvas-paper-nav',
-        data.nav_history.map(r => r.trade_date),
-        [
-          { label: '模拟盘收益率', color: '#ef4444', values: data.nav_history.map(r => Number(r.total_return_pct)) },
-          { label: 'A+H基准收益率', color: '#64748b', values: data.nav_history.map(r => Number(r.benchmark_return_pct || 0)) }
-        ],
-        '%'
-      );
+      const nonCash = (data.allocation || []).find(a => a.symbol !== 'CASH');
+      const firstSym = (nonCash && nonCash.chart_symbol) || '600036.SH';
+      loadKline(firstSym, (nonCash && nonCash.symbol) || firstSym);
     }
 
-    async function loadResearch() {
-      const res = await fetch('/api/research');
-      const data = await res.json();
+    function renderAllocationCard(alloc) {
+      const box = document.getElementById('alloc-container');
+      if (!alloc.length) {
+        box.innerHTML = `<div class="muted" style="padding:24px 0;text-align:center">当前账户暂无持仓或预埋单</div>`;
+        return;
+      }
 
+      const r = 40, cx = 50, cy = 50, circ = 2 * Math.PI * r;
+      let offset = 0;
+      const totalW = Math.max(alloc.reduce((a, b) => a + b.weight_pct, 0), 100);
+      const arcs = alloc.map((item, i) => {
+        const len = Math.max(0, (item.weight_pct / totalW) * circ);
+        const color = item.symbol === 'CASH' ? '#475569' : ALLOC_COLORS[i % ALLOC_COLORS.length];
+        const seg = `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${color}" stroke-width="10.5"
+          stroke-dasharray="${Math.max(0, len - 1.8)} ${circ}" stroke-dashoffset="${-offset}" transform="rotate(-90 ${cx} ${cy})" />`;
+        offset += len;
+        return seg;
+      }).join('');
+
+      const activeCount = alloc.filter(a => a.symbol !== 'CASH').length;
+      const statusText = alloc[0].status === 'QUEUED_OPEN' ? '开盘预埋目标配比' : '当前实盘资产配比';
+      const itemsHtml = alloc.map((item, i) => {
+        const color = item.symbol === 'CASH' ? '#475569' : ALLOC_COLORS[i % ALLOC_COLORS.length];
+        return `
+          <div class="alloc-item" data-sym="${item.chart_symbol}" onclick="loadKline('${item.chart_symbol}', '${item.symbol}')">
+            <div class="alloc-top">
+              <div style="display:flex;align-items:center;gap:7px;min-width:0">
+                <span class="swatch" style="background:${color}"></span>
+                <strong class="mono">${item.symbol}</strong>
+                <span class="ink2" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${item.name}</span>
+              </div>
+              <span class="mono" style="font-weight:600">${item.weight_pct.toFixed(1)}%</span>
+            </div>
+            <div class="alloc-bar-track">
+              <div class="alloc-bar-fill" style="width:${Math.min(100, item.weight_pct)}%;background:${color}"></div>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      box.innerHTML = `
+        <div class="donut-row">
+          <svg class="donut-svg" viewBox="0 0 100 100">
+            <circle cx="50" cy="50" r="${r}" fill="none" stroke="var(--surface-2)" stroke-width="10.5" />
+            ${arcs}
+          </svg>
+          <div class="donut-summary">
+            <div class="metric-label">${statusText}</div>
+            <div class="donut-big mono" style="margin-top:4px">${activeCount} 只核心标的</div>
+            <div class="donut-caption">单赛道上限 ≤ 2 只 · 目标波动率 18%</div>
+          </div>
+        </div>
+        <div class="alloc-list">${itemsHtml}</div>
+      `;
+    }
+
+    function renderPositionsTable(positions) {
+      const tbody = document.getElementById('tbody-positions');
+      if (!positions.length) {
+        tbody.innerHTML = `
+          <tr>
+            <td colspan="11" style="padding:22px;text-align:center;color:var(--ink-3)">
+              当前账户处于开盘前待建仓状态（可用资金已锁定于下方 4 笔开盘委托单）；切换顶部「近90交易日走步验证账本」可检视连续持仓头寸与浮盈。
+            </td>
+          </tr>`;
+        return;
+      }
+      tbody.innerHTML = positions.map(p => `
+        <tr class="clickable" onclick="loadKline('${p.symbol}', '${p.symbol}')">
+          <td>
+            <div class="sym-cell"><strong class="mono">${p.symbol}</strong><span class="ink2">${p.name}</span></div>
+          </td>
+          <td><span class="chip chip-neutral">${p.market} · ${p.currency}</span></td>
+          <td class="num">${p.total_qty.toLocaleString()}</td>
+          <td class="num">${p.sellable_qty.toLocaleString()} / ${p.t1_frozen_qty > 0 ? '<span class="gold">冻' + p.t1_frozen_qty + '</span>' : '<span class="muted">0</span>'}</td>
+          <td class="num">${p.avg_cost.toFixed(3)}</td>
+          <td class="num">${p.market_price.toFixed(3)}</td>
+          <td class="num">${fmtMoney(p.market_value_cny)}</td>
+          <td class="num">${p.weight_pct.toFixed(1)}%</td>
+          <td class="num ${pnlClass(p.unrealized_pnl_cny)}">${fmtSignedMoney(p.unrealized_pnl_cny)}</td>
+          <td class="num"><span class="chip ${p.unrealized_pnl_pct >= 0 ? 'chip-up' : 'chip-down'}">${fmtPct(p.unrealized_pnl_pct)}</span></td>
+          <td class="num gold">${p.stop_price > 0 ? p.stop_price.toFixed(3) : '--'}</td>
+        </tr>
+      `).join('');
+    }
+
+    function formatOrderReason(o) {
+      let r = String(o.reason || '');
+      // Condense 19-digit LongPort order ID cleanly while preserving full ID on hover title
+      r = r.replace(/#(\d{4})\d{11}(\d{4})/g, '#$1…$2');
+      return r;
+    }
+
+    function renderOrdersTable(orders) {
+      const tbody = document.getElementById('tbody-orders');
+      if (!orders.length) {
+        tbody.innerHTML = `<tr><td colspan="9" style="padding:20px;text-align:center" class="muted">暂无委托流水记录</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = orders.map(o => {
+        let stChip = `<span class="chip chip-gold">已成交</span>`;
+        if (o.status === 'PENDING_OPEN') {
+          stChip = `<span class="chip chip-amber">${o.raw_status === 'NotReported' ? '官方待报' : '待开盘'}</span>`;
+        } else if (o.status === 'CANCELED') {
+          stChip = `<span class="chip chip-neutral">已撤单</span>`;
+        } else if (o.status === 'REJECTED') {
+          stChip = `<span class="chip chip-neutral">未成交</span>`;
+        }
+        const sideChip = o.side === 'BUY'
+          ? `<span class="chip chip-up">买入</span>`
+          : `<span class="chip chip-down">卖出</span>`;
+        const curPrefix = o.currency === 'HKD' ? 'HK$' : '¥';
+        const pxVal = Number(o.fill_price || o.ref_price || 0);
+        return `
+          <tr class="clickable" onclick="loadKline('${o.symbol}', '${o.symbol}')">
+            <td>${stChip}</td>
+            <td class="mono ink2">${o.trade_date}</td>
+            <td><div class="sym-cell"><strong class="mono">${o.symbol}</strong><span class="ink2">${o.name}</span></div></td>
+            <td>${sideChip}</td>
+            <td class="num">${Number(o.qty).toLocaleString()}</td>
+            <td class="num">${pxVal > 0 ? curPrefix + pxVal.toFixed(3) : '--'}</td>
+            <td class="num ink2">${fmtMoney(o.total_fee_cny)}</td>
+            <td class="num ${pnlClass(o.net_cash_delta_cny)}">${fmtSignedMoney(o.net_cash_delta_cny)}</td>
+            <td class="ink2" style="max-width:320px;overflow:hidden;text-overflow:ellipsis" title="${o.reason}">${formatOrderReason(o)}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    /* ==================== K-LINE INSPECTOR ==================== */
+    async function loadKline(symbol, displayLabel) {
+      if (symbol === 'CASH') symbol = '511010.SH';
+      selectedSymbol = symbol;
+      document.querySelectorAll('.alloc-item').forEach(el => {
+        el.classList.toggle('selected', el.getAttribute('data-sym') === symbol && el.textContent.indexOf('CASH') === -1);
+      });
+      try {
+        const res = await fetch('/api/kline/' + encodeURIComponent(symbol) + '?bars=110');
+        if (!res.ok) return;
+        cachedKline = await res.json();
+        const m = cachedKline.meta;
+        const proxyNote = (displayLabel && displayLabel !== cachedKline.canonical_symbol && displayLabel !== 'CASH')
+          ? ` (官方模拟盘映射: ${displayLabel})`
+          : '';
+        document.getElementById('kline-title').textContent =
+          `${m.symbol} ${m.name}${proxyNote} · 近 ${cachedKline.candles.length} 交易日量价与吊灯止损结构`;
+        document.getElementById('kline-badge-meta').innerHTML =
+          `<span class="tag-outline">${m.market} · ${m.asset_type}</span><span class="tag-outline">${m.category}</span><span class="tag-outline">整手 ${m.lot_size} 股</span>`;
+        drawCandlestickChart('canvas-kline', cachedKline.candles);
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    /* ==================== VIEW 2: RESEARCH ==================== */
+    const SHORT_STRAT_NAMES = {
+      'AH_Structural_Alpha': ['A+H结构化多因子 (主策略)', '趋势过滤 + 18%波动率目标 + ATR吊灯止损'],
+      'Benchmark_50CN_50HK': ['50%沪深300 + 50%盈富基金', 'A+H 双市场被动宽基基准'],
+      'Pure_CS_Momentum': ['纯截面20日动量轮动', 'Top-4 等权周度轮动 · 无止损无赛道上限'],
+      'Donchian_Turtle': ['20日唐奇安突破 (海龟改良)', '通道突破入场 + 逆波动率加权'],
+      'Dual_MA_Trend': ['经典双均线趋势 (MA20/60)', '均线多头排列持仓 · 空头停泊国债'],
+      'Bollinger_RSI_MeanRev': ['布林带 + RSI14 均值回归', '下轨超跌抄底 · 中轨止盈']
+    };
+
+    async function loadResearch() {
+      if (!cachedResearch) {
+        const res = await fetch('/api/research');
+        cachedResearch = await res.json();
+      }
+      const data = cachedResearch;
       const palette = {
-        'AH_Structural_Alpha': '#ef4444',
+        'AH_Structural_Alpha': cssVar('--gold'),
         'Pure_CS_Momentum': '#f59e0b',
-        'Donchian_Turtle': '#3b82f6',
-        'Dual_MA_Trend': '#8b5cf6',
-        'Benchmark_50CN_50HK': '#94a3b8',
+        'Donchian_Turtle': '#38bdf8',
+        'Dual_MA_Trend': '#818cf8',
+        'Benchmark_50CN_50HK': '#64748b',
         'Bollinger_RSI_MeanRev': '#10b981'
       };
 
       const series = data.strategies.map(st => ({
-        label: st.name.split(' ')[0],
-        color: palette[st.id] || '#38bdf8',
-        width: st.id === 'AH_Structural_Alpha' ? 2.8 : 1.5,
+        id: st.id,
+        label: (SHORT_STRAT_NAMES[st.id] || [st.name])[0].split(' ')[0],
+        color: palette[st.id] || '#94a3b8',
+        width: st.id === 'AH_Structural_Alpha' ? 2.4 : 1.35,
+        fill: st.id === 'AH_Structural_Alpha',
         values: (data.equity_curves[st.id] || []).map(v => (v - 1.0) * 100.0)
       }));
 
-      document.getElementById('research-legend').innerHTML = data.strategies.map(st => `
-        <span class="legend-item">
-          <span class="legend-box" style="background:${palette[st.id] || '#38bdf8'};height:${st.id==='AH_Structural_Alpha'?'4px':'2px'}"></span>
-          ${st.name}
-        </span>
-      `).join('');
-
       const oosIdx = data.dates.findIndex(d => d >= '2025-07-01');
-      drawDualLineChart('canvas-research', data.dates, series, '%', oosIdx);
+      drawDualPanePerformanceChart(
+        'canvas-research',
+        data.dates,
+        series,
+        data.alpha_drawdown_pct || [],
+        { oosIdx, readoutId: 'research-readout' }
+      );
 
       document.getElementById('tbody-research').innerHTML = data.strategies.map(st => {
         const f = st.full_3yr;
         const is_m = st.in_sample_24_25H1;
         const oos_m = st.out_of_sample_25H2_26;
-        const highlight = st.id === 'AH_Structural_Alpha' ? 'style="background:rgba(239,68,68,0.08);font-weight:600"' : '';
+        const isPrimary = st.id === 'AH_Structural_Alpha';
+        const [title, sub] = SHORT_STRAT_NAMES[st.id] || [st.name, ''];
         return `
-          <tr ${highlight}>
-            <td>${st.name}</td>
-            <td class="${clsPnl(f.total_return_pct)}">${fmtPct(f.total_return_pct)}</td>
-            <td class="${clsPnl(f.cagr_pct)}">${fmtPct(f.cagr_pct)}</td>
-            <td><strong>${f.sharpe.toFixed(3)}</strong></td>
-            <td>${f.sortino.toFixed(3)}</td>
-            <td class="down">${fmtPct(f.max_drawdown_pct)}</td>
-            <td>${f.calmar.toFixed(3)}</td>
-            <td>${is_m.sharpe.toFixed(3)}</td>
-            <td class="${clsPnl(oos_m.sharpe)}"><strong>${oos_m.sharpe.toFixed(3)}</strong> (${fmtPct(oos_m.total_return_pct)})</td>
-            <td class="${clsPnl(st.year_2024_pct)}">${fmtPct(st.year_2024_pct)}</td>
-            <td class="${clsPnl(st.year_2025_pct)}">${fmtPct(st.year_2025_pct)}</td>
-            <td class="${clsPnl(st.year_2026_pct)}">${fmtPct(st.year_2026_pct)}</td>
-            <td>${st.trade_count_3yr}</td>
+          <tr class="${isPrimary ? 'row-highlight' : ''}">
+            <td>
+              <div style="display:flex;align-items:center;gap:8px">
+                <span class="swatch" style="background:${palette[st.id]}"></span>
+                <div>
+                  <strong style="font-weight:${isPrimary ? 600 : 500}">${title}</strong>
+                  ${sub ? `<span class="sym-sub">${sub}</span>` : ''}
+                </div>
+              </div>
+            </td>
+            <td class="num ${pnlClass(f.total_return_pct)}"><strong>${fmtPct(f.total_return_pct)}</strong></td>
+            <td class="num ${pnlClass(f.cagr_pct)}">${fmtPct(f.cagr_pct)}</td>
+            <td class="num"><strong>${f.sharpe.toFixed(3)}</strong></td>
+            <td class="num">${f.sortino.toFixed(3)}</td>
+            <td class="num down">${fmtPct(f.max_drawdown_pct)}</td>
+            <td class="num">${f.calmar.toFixed(3)}</td>
+            <td class="num ink2">${is_m.sharpe.toFixed(3)}</td>
+            <td class="num ${pnlClass(oos_m.sharpe)}"><strong>${oos_m.sharpe.toFixed(3)}</strong></td>
+            <td class="num ${pnlClass(oos_m.total_return_pct)}">${fmtPct(oos_m.total_return_pct)}</td>
+            <td class="num ${pnlClass(st.year_2024_pct)}">${fmtPct(st.year_2024_pct)}</td>
+            <td class="num ${pnlClass(st.year_2025_pct)}">${fmtPct(st.year_2025_pct)}</td>
+            <td class="num ${pnlClass(st.year_2026_pct)}"><strong>${fmtPct(st.year_2026_pct)}</strong></td>
+            <td class="num ink2">${st.trade_count_3yr}</td>
           </tr>
         `;
       }).join('');
 
       const months = ['01','02','03','04','05','06','07','08','09','10','11','12'];
       const mr = data.alpha_monthly_returns || {};
+      const primaryStrat = data.strategies.find(s => s.id === 'AH_Structural_Alpha') || {};
+      const yrTotals = { '2024': primaryStrat.year_2024_pct, '2025': primaryStrat.year_2025_pct, '2026': primaryStrat.year_2026_pct };
+
       document.getElementById('tbody-monthly').innerHTML = Object.keys(mr).sort().map(yr => {
         const cells = months.map(m => {
           const val = mr[yr][m];
-          if (val === undefined) return '<td style="color:var(--muted)">--</td>';
+          if (val === undefined) return '<td class="num muted">--</td>';
+          const alpha = Math.min(0.32, Math.abs(val) / 20);
           const bg = val > 0
-            ? `rgba(239, 68, 68, ${Math.min(0.45, Math.abs(val)/18)})`
-            : (val < 0 ? `rgba(16, 185, 129, ${Math.min(0.45, Math.abs(val)/18)})` : 'transparent');
-          return `<td style="background:${bg}" class="${clsPnl(val)}">${fmtPct(val)}</td>`;
+            ? `rgba(239, 68, 68, ${alpha})`
+            : (val < 0 ? `rgba(16, 185, 129, ${alpha})` : 'transparent');
+          return `<td class="num ${pnlClass(val)}" style="background:${bg}">${fmtPct(val)}</td>`;
         }).join('');
-        return `<tr><td><strong>${yr}</strong></td>${cells}</tr>`;
+        const yTot = yrTotals[yr] || 0;
+        return `<tr><td class="mono"><strong>${yr}</strong></td>${cells}<td class="num ${pnlClass(yTot)}"><strong>${fmtPct(yTot)}</strong></td></tr>`;
       }).join('');
     }
 
-    async function loadSignals() {
+    /* ==================== VIEW 3: SCREENER ==================== */
+    async function loadScreener() {
       const res = await fetch('/api/signals?account_id=live_paper');
       const plan = await res.json();
       const snap = plan.factor_snapshot;
-      document.getElementById('signal-header-note').textContent =
-        `信号基准日: ${snap.as_of_date} | 全市场站上MA20宽度: ${snap.breadth_above_ma20_pct}% | 站上MA50宽度: ${snap.breadth_above_ma50_pct}% | 综合状态: ${snap.market_regime}`;
+      document.getElementById('screener-subtitle').textContent =
+        `信号截面日: ${snap.as_of_date} · 站上MA20宽度 ${snap.breadth_above_ma20_pct}% · 站上MA50宽度 ${snap.breadth_above_ma50_pct}% · 状态机 ${snap.market_regime} (点击任意标的跳转K线检视)`;
 
-      const targetWeights = plan.target_weights || {};
+      const twMap = plan.target_weights || {};
       document.getElementById('tbody-signals').innerHTML = snap.rankings.map((r, idx) => {
-        const tw = targetWeights[r.symbol] ? (targetWeights[r.symbol] * 100).toFixed(1) + '%' : '--';
+        const tw = twMap[r.symbol];
+        const statusChip = (tw && r.category !== 'BOND')
+          ? `<span class="chip chip-gold">核心入选 ${(tw * 100).toFixed(1)}%</span>`
+          : (r.trend_qualified ? `<span class="chip chip-neutral">趋势备选</span>` : `<span class="ink2">趋势未达标</span>`);
         return `
-          <tr>
-            <td>#${idx + 1}</td>
-            <td>${targetWeights[r.symbol] && r.category !== 'BOND'
-              ? '<span class="badge qual">入选组合 (' + tw + ')</span>'
-              : (r.trend_qualified ? '<span class="badge filled">趋势达标备选</span>' : '<span style="color:var(--muted)">观望/回避</span>')}</td>
-            <td><strong>${r.symbol}</strong></td>
-            <td>${r.name}</td>
-            <td><span class="badge ${r.market.toLowerCase()}">${r.market}</span></td>
-            <td>${r.category}</td>
-            <td><strong>${r.composite_score.toFixed(3)}</strong></td>
-            <td>${r.close.toFixed(3)}</td>
-            <td style="color:var(--muted)">${r.ma20.toFixed(2)} / ${r.ma50.toFixed(2)}</td>
-            <td class="${clsPnl(r.ret20_pct)}">${fmtPct(r.ret20_pct)}</td>
-            <td class="${clsPnl(r.ret60_pct)}">${fmtPct(r.ret60_pct)}</td>
-            <td>${r.vol20_pct.toFixed(1)}%</td>
-            <td>${r.efficiency20.toFixed(3)}</td>
-            <td>${r.rsi14.toFixed(1)}</td>
-            <td class="amber">${r.chandelier_stop.toFixed(3)}</td>
+          <tr class="clickable ${tw && r.category !== 'BOND' ? 'row-highlight' : ''}" onclick="jumpToKline('${r.symbol}')">
+            <td class="mono ink2">${String(idx + 1).padStart(2, '0')}</td>
+            <td>${statusChip}</td>
+            <td><div class="sym-cell"><strong class="mono">${r.symbol}</strong><span class="ink2">${r.name}</span></div></td>
+            <td><span class="chip chip-neutral">${r.market} · ${r.category}</span></td>
+            <td class="num"><strong>${r.composite_score.toFixed(3)}</strong></td>
+            <td class="num">${r.close.toFixed(3)}</td>
+            <td class="num ink2">${r.ma20.toFixed(2)} / ${r.ma50.toFixed(2)}</td>
+            <td class="num ${pnlClass(r.ret20_pct)}">${fmtPct(r.ret20_pct)}</td>
+            <td class="num ${pnlClass(r.ret60_pct)}">${fmtPct(r.ret60_pct)}</td>
+            <td class="num">${r.vol20_pct.toFixed(1)}%</td>
+            <td class="num">${r.efficiency20.toFixed(3)}</td>
+            <td class="num">${r.rsi14.toFixed(1)}</td>
+            <td class="num gold">${r.chandelier_stop.toFixed(3)}</td>
           </tr>
         `;
       }).join('');
     }
 
+    function jumpToKline(sym) {
+      const firstTab = document.querySelectorAll('.nav-tab')[0];
+      switchView('desk', firstTab);
+      loadKline(sym, sym);
+      document.getElementById('kline-panel').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+
+    /* ==================== VIEW 4: REPLAY & GATEWAYS ==================== */
     async function loadReplayStatus() {
       const res = await fetch('/api/replay/status');
-      renderReplay(await res.json());
+      cachedReplay = await res.json();
+      if (currentView === 'replay') renderReplay(cachedReplay);
     }
     async function replayReset() {
       if (autoPlayTimer) toggleAutoPlay();
       const res = await fetch('/api/replay/reset?lookback_days=120', { method: 'POST' });
-      renderReplay(await res.json());
+      cachedReplay = await res.json();
+      renderReplay(cachedReplay);
     }
     async function replayStep(days) {
       const res = await fetch('/api/replay/step?days=' + days, { method: 'POST' });
-      const data = await res.json();
-      renderReplay(data);
-      if (data.finished && autoPlayTimer) toggleAutoPlay();
+      cachedReplay = await res.json();
+      renderReplay(cachedReplay);
+      if (cachedReplay.finished && autoPlayTimer) toggleAutoPlay();
     }
     function toggleAutoPlay() {
       const btn = document.getElementById('btn-autoplay');
       if (autoPlayTimer) {
         clearInterval(autoPlayTimer);
         autoPlayTimer = null;
-        btn.textContent = '自动连续回放';
+        btn.textContent = '自动连续推演';
       } else {
-        btn.textContent = '暂停自动回放';
-        autoPlayTimer = setInterval(() => replayStep(1), 800);
+        btn.textContent = '暂停连续推演';
+        autoPlayTimer = setInterval(() => replayStep(1), 750);
       }
     }
     function renderReplay(data) {
-      document.getElementById('replay-date-label').textContent =
-        `当前回放日期: ${data.current_date} (进度 ${data.progress_pct}%)${data.finished ? ' · 已回放至最新收盘日' : ''}`;
+      document.getElementById('replay-progress-lbl').textContent =
+        `${data.current_date} · 推演进度 ${data.progress_pct}%${data.finished ? ' (已抵达最新收盘)' : ''}`;
       const s = data.summary;
-      document.getElementById('replay-kpis').innerHTML = `
-        <div class="kpi-card"><div class="kpi-label">沙盒总权益</div><div class="kpi-val">${fmtMoney(s.total_equity_cny)}</div></div>
-        <div class="kpi-card"><div class="kpi-label">沙盒累计收益率</div><div class="kpi-val ${clsPnl(s.total_return_pct)}">${fmtPct(s.total_return_pct)}</div></div>
-        <div class="kpi-card"><div class="kpi-label">沙盒最大回撤</div><div class="kpi-val down">${fmtPct(s.max_drawdown_pct)}</div></div>
-        <div class="kpi-card"><div class="kpi-label">可用现金 / 累计税费</div><div class="kpi-val">${fmtMoney(s.cash_cny)}</div><div class="kpi-sub">税费: ${fmtMoney(s.cumulative_fees_cny)}</div></div>
+      document.getElementById('replay-metrics').innerHTML = `
+        <div class="metric-cell"><div class="metric-label">沙盒净资产</div><div class="metric-value">${fmtMoney(s.total_equity_cny)}</div></div>
+        <div class="metric-cell"><div class="metric-label">期间收益率</div><div class="metric-value ${pnlClass(s.total_return_pct)}">${fmtPct(s.total_return_pct)}</div></div>
+        <div class="metric-cell"><div class="metric-label">水下最大回撤</div><div class="metric-value ${s.max_drawdown_pct < -0.005 ? 'down' : ''}">${fmtPct(s.max_drawdown_pct)}</div></div>
+        <div class="metric-cell"><div class="metric-label">可用现金 / 摩擦成本</div><div class="metric-value">${fmtMoney(s.cash_cny)}</div><div class="metric-foot">累计税费 ${fmtMoney(s.cumulative_fees_cny)}</div></div>
       `;
       document.getElementById('tbody-replay-pos').innerHTML = data.positions.map(p => `
         <tr>
-          <td><strong>${p.symbol}</strong></td><td>${p.name}</td><td>${p.total_qty}</td>
-          <td>${p.market_price.toFixed(3)}</td><td>${fmtMoney(p.market_value_cny)}</td>
-          <td class="${clsPnl(p.unrealized_pnl_pct)}">${fmtPct(p.unrealized_pnl_pct)}</td>
+          <td class="mono"><strong>${p.symbol}</strong></td><td>${p.name}</td>
+          <td class="num">${p.total_qty.toLocaleString()}</td><td class="num">${p.market_price.toFixed(3)}</td>
+          <td class="num">${fmtMoney(p.market_value_cny)}</td>
+          <td class="num ${pnlClass(p.unrealized_pnl_pct)}">${fmtPct(p.unrealized_pnl_pct)}</td>
         </tr>
-      `).join('') || '<tr><td colspan="6" style="color:var(--muted);text-align:center">空仓待买</td></tr>';
+      `).join('') || `<tr><td colspan="6" style="text-align:center;padding:18px" class="muted">空仓等待信号</td></tr>`;
 
-      document.getElementById('tbody-replay-orders').innerHTML = data.recent_orders.slice(0, 12).map(o => `
+      document.getElementById('tbody-replay-orders').innerHTML = data.recent_orders.slice(0, 10).map(o => `
         <tr>
-          <td>${o.trade_date}</td><td>${o.symbol}</td>
-          <td><span class="badge ${o.side.toLowerCase()}">${o.side}</span></td>
-          <td>${o.qty}</td><td>${Number(o.fill_price).toFixed(3)}</td><td>¥${Number(o.total_fee_cny).toFixed(2)}</td>
+          <td class="mono ink2">${o.trade_date}</td><td class="mono"><strong>${o.symbol}</strong></td>
+          <td><span class="chip ${o.side === 'BUY' ? 'chip-up' : 'chip-down'}">${o.side}</span></td>
+          <td class="num">${Number(o.qty).toLocaleString()}</td>
+          <td class="num">${Number(o.fill_price).toFixed(3)}</td>
+          <td class="num">${fmtMoney(o.total_fee_cny)}</td>
         </tr>
       `).join('');
 
-      drawDualLineChart(
-        'canvas-replay-nav',
-        data.nav_history.map(r => r.trade_date),
+      const nav = data.nav_history || [];
+      drawDualPanePerformanceChart(
+        'canvas-replay',
+        nav.map(r => r.trade_date),
         [
-          { label: '沙盒净值%', color: '#ef4444', values: data.nav_history.map(r => Number(r.total_return_pct)) },
-          { label: 'A+H基准%', color: '#64748b', values: data.nav_history.map(r => Number(r.benchmark_return_pct || 0)) }
+          { label: '沙盒净值', color: cssVar('--gold'), width: 2.2, fill: true, values: nav.map(r => Number(r.total_return_pct)) },
+          { label: 'A+H基准', color: '#64748b', width: 1.3, dashed: true, values: nav.map(r => Number(r.benchmark_return_pct || 0)) }
         ],
-        '%'
+        nav.map(r => Number(r.drawdown_pct || 0)),
+        { readoutId: 'replay-readout' }
       );
     }
 
-    async function loadBrokers() {
+    async function loadGateways() {
       const res = await fetch('/api/brokers');
       const b = await res.json();
-      document.getElementById('broker-cards').innerHTML = [b.futu, b.longport].map(item => `
-        <div style="background:var(--panel-2);border:1px solid var(--border);border-radius:8px;padding:15px">
-          <div style="display:flex;justify-content:space-between;align-items:center">
-            <strong>${item.broker}</strong>
-            <span class="badge ${item.ready ? 'filled' : 'pending'}">${item.ready ? '已就绪直连' : '待配置手机号实名网关'}</span>
+      document.getElementById('gateway-cards').innerHTML = [b.longport, b.futu].map(item => `
+        <div class="gateway-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <div style="display:flex;align-items:center;gap:8px">
+              <span class="led ${item.ready ? 'open' : 'standby'}"></span>
+              <strong style="font-size:13px">${item.broker}</strong>
+            </div>
+            <span class="chip ${item.ready ? 'chip-down' : 'chip-neutral'}">${item.ready ? 'CONNECTED · PAPER ONLY' : 'STANDBY'}</span>
           </div>
-          <ul class="guide-list">
-            ${item.setup_guide.map(g => `<li>• ${g}</li>`).join('')}
+          <ul class="gateway-list">
+            ${item.setup_guide.map(g => `<li>· ${g.replace(/^\d+\.\s*/, '')}</li>`).join('')}
           </ul>
         </div>
       `).join('');
     }
 
-    function drawDualLineChart(canvasId, labels, seriesList, unitSuffix = '%', vLineIdx = -1) {
-      const canvas = document.getElementById(canvasId);
-      if (!canvas) return;
+    /* ==================== RETINA INTERACTIVE CHART ENGINE ==================== */
+    function setupRetinaCanvas(canvas) {
+      const dpr = window.devicePixelRatio || 2;
+      const rect = canvas.getBoundingClientRect();
+      const cssW = Math.max(rect.width, 320);
+      const cssH = Math.max(rect.height, 200);
+      if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+        canvas.width = Math.round(cssW * dpr);
+        canvas.height = Math.round(cssH * dpr);
+      }
       const ctx = canvas.getContext('2d');
-      const W = canvas.width, H = canvas.height;
-      ctx.clearRect(0, 0, W, H);
-      if (!labels || labels.length === 0) return;
-
-      const pad = { top: 20, right: 24, bottom: 32, left: 60 };
-      const plotW = W - pad.left - pad.right;
-      const plotH = H - pad.top - pad.bottom;
-
-      let minV = 0, maxV = 0;
-      seriesList.forEach(s => s.values.forEach(v => {
-        if (v < minV) minV = v;
-        if (v > maxV) maxV = v;
-      }));
-      const span = Math.max(maxV - minV, 2.0);
-      minV -= span * 0.08;
-      maxV += span * 0.08;
-
-      const xOf = i => pad.left + (labels.length <= 1 ? plotW / 2 : (i / (labels.length - 1)) * plotW);
-      const yOf = v => pad.top + plotH - ((v - minV) / (maxV - minV)) * plotH;
-
-      // Grid lines
-      ctx.strokeStyle = '#1e293b';
-      ctx.lineWidth = 1;
-      ctx.fillStyle = '#8b9bb4';
-      ctx.font = '11px -apple-system, sans-serif';
-      for (let g = 0; g <= 4; g++) {
-        const val = minV + (g / 4) * (maxV - minV);
-        const y = yOf(val);
-        ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(W - pad.right, y); ctx.stroke();
-        ctx.fillText((val >= 0 ? '+' : '') + val.toFixed(1) + unitSuffix, 6, y + 4);
-      }
-
-      // Zero baseline
-      if (minV < 0 && maxV > 0) {
-        ctx.strokeStyle = '#334155';
-        ctx.setLineDash([4, 4]);
-        const y0 = yOf(0);
-        ctx.beginPath(); ctx.moveTo(pad.left, y0); ctx.lineTo(W - pad.right, y0); ctx.stroke();
-        ctx.setLineDash([]);
-      }
-
-      // Out-of-sample vertical divider
-      if (vLineIdx > 0 && vLineIdx < labels.length) {
-        const vx = xOf(vLineIdx);
-        ctx.strokeStyle = '#f59e0b';
-        ctx.setLineDash([6, 4]);
-        ctx.beginPath(); ctx.moveTo(vx, pad.top); ctx.lineTo(vx, H - pad.bottom); ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.fillStyle = '#f59e0b';
-        ctx.fillText('← 样本内 | 样本外盲测 (2025.07+) →', Math.max(pad.left, vx - 85), pad.top + 12);
-      }
-
-      // X-axis date ticks
-      ctx.fillStyle = '#8b9bb4';
-      const step = Math.max(1, Math.floor((labels.length - 1) / 6));
-      for (let i = 0; i < labels.length; i += step) {
-        ctx.fillText(labels[i], xOf(i) - 28, H - 10);
-      }
-
-      // Plot lines
-      seriesList.forEach(s => {
-        if (!s.values.length) return;
-        ctx.strokeStyle = s.color;
-        ctx.lineWidth = s.width || 2.2;
-        ctx.beginPath();
-        s.values.forEach((v, i) => {
-          const x = xOf(i), y = yOf(v);
-          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-        });
-        ctx.stroke();
-      });
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      return { ctx, W: cssW, H: cssH };
     }
 
+    function fmtAxisPct(val) {
+      const clean = Math.abs(val) < 0.05 ? 0 : val;
+      return (clean > 0 ? '+' : '') + clean.toFixed(1) + '%';
+    }
+
+    function renderDeskNavChart() {
+      if (!cachedOverview || !cachedOverview.nav_history) return;
+      let rows = cachedOverview.nav_history;
+      if (navRangeDays > 0 && rows.length > navRangeDays) {
+        rows = rows.slice(-navRangeDays);
+      }
+      const baseStrat = rows.length ? Number(rows[0].total_return_pct || 0) : 0;
+      const baseBench = rows.length ? Number(rows[0].benchmark_return_pct || 0) : 0;
+      const stratVals = rows.map(r => Number(r.total_return_pct || 0) - (navRangeDays > 0 ? baseStrat : 0));
+      const benchVals = rows.map(r => Number(r.benchmark_return_pct || 0) - (navRangeDays > 0 ? baseBench : 0));
+      const ddVals = rows.map(r => Number(r.drawdown_pct || 0));
+
+      drawDualPanePerformanceChart(
+        'canvas-desk-nav',
+        rows.map(r => r.trade_date),
+        [
+          { label: '策略净值', color: cssVar('--gold'), width: 2.2, fill: true, values: stratVals },
+          { label: 'A+H基准', color: '#64748b', width: 1.35, dashed: true, values: benchVals }
+        ],
+        ddVals,
+        {
+          onHover: (idx) => {
+            if (idx < 0 || idx >= rows.length) return;
+            const sv = stratVals[idx], bv = benchVals[idx], dv = ddVals[idx], av = sv - bv;
+            document.getElementById('ro-date').textContent = rows[idx].trade_date;
+            const elS = document.getElementById('ro-strat');
+            elS.textContent = fmtPct(sv); elS.className = pnlClass(sv);
+            const elB = document.getElementById('ro-bench');
+            elB.textContent = fmtPct(bv); elB.className = pnlClass(bv);
+            const elA = document.getElementById('ro-alpha');
+            elA.textContent = fmtPct(av); elA.className = pnlClass(av);
+            document.getElementById('ro-dd').textContent = fmtPct(dv);
+          }
+        }
+      );
+    }
+
+    function drawDualPanePerformanceChart(canvasId, labels, seriesList, drawdownValues, opts = {}) {
+      const canvas = document.getElementById(canvasId);
+      if (!canvas || !labels || !labels.length) return;
+
+      let hoverIdx = labels.length - 1;
+
+      function paint() {
+        const { ctx, W, H } = setupRetinaCanvas(canvas);
+        ctx.clearRect(0, 0, W, H);
+
+        const pad = { left: 58, right: 18, top: 14, bottom: 24 };
+        const hasDD = drawdownValues && drawdownValues.length === labels.length;
+        const gapH = hasDD ? 26 : 0;
+        const usableH = H - pad.top - pad.bottom - gapH;
+        const topH = hasDD ? Math.round(usableH * 0.72) : usableH;
+        const botH = hasDD ? (usableH - topH) : 0;
+        const botTop = pad.top + topH + gapH;
+        const plotW = W - pad.left - pad.right;
+
+        let minV = 0, maxV = 0;
+        seriesList.forEach(s => s.values.forEach(v => {
+          if (v < minV) minV = v;
+          if (v > maxV) maxV = v;
+        }));
+        const span = Math.max(maxV - minV, 1.5);
+        minV -= span * 0.09;
+        maxV += span * 0.09;
+
+        const xOf = i => pad.left + (labels.length <= 1 ? plotW / 2 : (i / (labels.length - 1)) * plotW);
+        const yTop = v => pad.top + topH - ((v - minV) / (maxV - minV)) * topH;
+
+        ctx.font = '11px "JetBrains Mono", "SF Mono", monospace';
+        ctx.fillStyle = cssVar('--ink-3');
+        ctx.strokeStyle = cssVar('--grid-line');
+        ctx.lineWidth = 1;
+        for (let g = 0; g <= 4; g++) {
+          const val = minV + (g / 4) * (maxV - minV);
+          const y = Math.round(yTop(val)) + 0.5;
+          ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(W - pad.right, y); ctx.stroke();
+          ctx.textAlign = 'right';
+          ctx.fillText(fmtAxisPct(val), pad.left - 8, y + 3.5);
+        }
+
+        if (minV < 0 && maxV > 0) {
+          const y0 = Math.round(yTop(0)) + 0.5;
+          ctx.strokeStyle = cssVar('--zero-line');
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath(); ctx.moveTo(pad.left, y0); ctx.lineTo(W - pad.right, y0); ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
+        if (opts.oosIdx && opts.oosIdx > 0 && opts.oosIdx < labels.length) {
+          const vx = Math.round(xOf(opts.oosIdx)) + 0.5;
+          ctx.fillStyle = cssVar('--gold-soft');
+          ctx.globalAlpha = 0.25;
+          ctx.fillRect(vx, pad.top, W - pad.right - vx, topH);
+          ctx.globalAlpha = 1.0;
+          ctx.strokeStyle = cssVar('--gold');
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath(); ctx.moveTo(vx, pad.top); ctx.lineTo(vx, pad.top + topH); ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = cssVar('--gold');
+          ctx.textAlign = 'left';
+          ctx.fillText('样本外盲测 (2025.07 →)', vx + 6, pad.top + 12);
+        }
+
+        seriesList.forEach(s => {
+          if (!s.values.length) return;
+          if (s.fill && labels.length > 1) {
+            const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + topH);
+            grad.addColorStop(0, cssVar('--gold-soft'));
+            grad.addColorStop(1, 'rgba(0,0,0,0)');
+            ctx.fillStyle = grad;
+            ctx.beginPath();
+            s.values.forEach((v, i) => {
+              const x = xOf(i), y = yTop(v);
+              if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+            });
+            ctx.lineTo(xOf(s.values.length - 1), pad.top + topH);
+            ctx.lineTo(xOf(0), pad.top + topH);
+            ctx.closePath();
+            ctx.fill();
+          }
+
+          ctx.strokeStyle = s.color;
+          ctx.lineWidth = s.width || 1.8;
+          if (s.dashed) ctx.setLineDash([4, 3]); else ctx.setLineDash([]);
+          ctx.beginPath();
+          s.values.forEach((v, i) => {
+            const x = xOf(i), y = yTop(v);
+            if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+          });
+          ctx.stroke();
+          ctx.setLineDash([]);
+        });
+
+        if (hasDD && botH > 20) {
+          const minDD = Math.min(-2.0, ...drawdownValues) * 1.12;
+          const yBot = v => botTop + ((0 - v) / (0 - minDD)) * botH;
+
+          ctx.strokeStyle = cssVar('--border');
+          ctx.beginPath(); ctx.moveTo(pad.left, botTop + 0.5); ctx.lineTo(W - pad.right, botTop + 0.5); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(pad.left, botTop + botH + 0.5); ctx.lineTo(W - pad.right, botTop + botH + 0.5); ctx.stroke();
+
+          ctx.fillStyle = cssVar('--ink-3');
+          ctx.textAlign = 'left';
+          ctx.font = '10px "JetBrains Mono", "SF Mono", monospace';
+          ctx.fillText('DRAWDOWN', pad.left + 4, botTop - 5);
+
+          ctx.font = '11px "JetBrains Mono", "SF Mono", monospace';
+          ctx.textAlign = 'right';
+          ctx.fillText('0.0%', pad.left - 8, botTop + 9);
+          ctx.fillText(minDD.toFixed(1) + '%', pad.left - 8, botTop + botH);
+
+          ctx.fillStyle = cssVar('--down-soft');
+          ctx.beginPath();
+          ctx.moveTo(xOf(0), botTop);
+          drawdownValues.forEach((v, i) => ctx.lineTo(xOf(i), yBot(v)));
+          ctx.lineTo(xOf(drawdownValues.length - 1), botTop);
+          ctx.closePath();
+          ctx.fill();
+
+          ctx.strokeStyle = cssVar('--down');
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          drawdownValues.forEach((v, i) => {
+            const x = xOf(i), y = yBot(v);
+            if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+          });
+          ctx.stroke();
+        }
+
+        ctx.fillStyle = cssVar('--ink-3');
+        ctx.textAlign = 'center';
+        const ticks = 6;
+        for (let t = 0; t <= ticks; t++) {
+          const idx = Math.round((t / ticks) * (labels.length - 1));
+          const x = Math.min(W - pad.right - 28, Math.max(pad.left + 28, xOf(idx)));
+          ctx.fillText(labels[idx], x, H - 6);
+        }
+
+        if (hoverIdx >= 0 && hoverIdx < labels.length) {
+          const hx = Math.round(xOf(hoverIdx)) + 0.5;
+          ctx.strokeStyle = cssVar('--crosshair');
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(hx, pad.top);
+          ctx.lineTo(hx, H - pad.bottom);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          seriesList.forEach(s => {
+            const val = s.values[hoverIdx];
+            if (val === undefined) return;
+            const hy = yTop(val);
+            ctx.fillStyle = s.color;
+            ctx.beginPath(); ctx.arc(hx, hy, 3.5, 0, Math.PI * 2); ctx.fill();
+          });
+
+          if (opts.onHover) opts.onHover(hoverIdx);
+          if (opts.readoutId) {
+            const rEl = document.getElementById(opts.readoutId);
+            if (rEl) {
+              const items = seriesList.map(s => {
+                const v = s.values[hoverIdx] || 0;
+                return `<span class="readout-kv"><span class="swatch" style="background:${s.color}"></span><span class="readout-k">${s.label}</span><strong class="${pnlClass(v)}">${fmtPct(v)}</strong></span>`;
+              }).join('');
+              rEl.innerHTML = `<span class="readout-kv"><span class="readout-k">日期</span><strong>${labels[hoverIdx]}</strong></span>` + items;
+            }
+          }
+        }
+      }
+
+      paint();
+      canvas._repaint = paint;
+      canvas.onmousemove = (ev) => {
+        const rect = canvas.getBoundingClientRect();
+        const padLeft = 58, padRight = 18;
+        const plotW = rect.width - padLeft - padRight;
+        const relX = Math.max(0, Math.min(plotW, ev.clientX - rect.left - padLeft));
+        hoverIdx = Math.round((relX / Math.max(plotW, 1)) * (labels.length - 1));
+        paint();
+      };
+      canvas.onmouseleave = () => {
+        hoverIdx = labels.length - 1;
+        paint();
+      };
+    }
+
+    /* ==================== RETINA CANDLESTICK + RIGHT-AXIS CALLOUTS ==================== */
+    function drawCandlestickChart(canvasId, candles) {
+      const canvas = document.getElementById(canvasId);
+      if (!canvas || !candles || !candles.length) return;
+
+      let hoverIdx = candles.length - 1;
+
+      function updateReadout(c) {
+        if (!c) return;
+        const chgCls = c.close >= c.open ? 'up' : 'down';
+        document.getElementById('kr-date').textContent = c.date;
+        document.getElementById('kr-o').textContent = c.open.toFixed(3);
+        document.getElementById('kr-h').textContent = c.high.toFixed(3);
+        document.getElementById('kr-l').textContent = c.low.toFixed(3);
+        const elC = document.getElementById('kr-c');
+        elC.textContent = c.close.toFixed(3);
+        elC.className = chgCls;
+        document.getElementById('kr-ma20').textContent = c.ma20 ? c.ma20.toFixed(3) : '--';
+        document.getElementById('kr-ma50').textContent = c.ma50 ? c.ma50.toFixed(3) : '--';
+        document.getElementById('kr-stop').textContent = c.stop ? c.stop.toFixed(3) : '--';
+        document.getElementById('kr-rsi').textContent = c.rsi14 ? c.rsi14.toFixed(1) : '--';
+      }
+
+      function drawRightTag(ctx, x, y, text, bgColor, textColor) {
+        ctx.font = '10.5px "JetBrains Mono", "SF Mono", monospace';
+        const w = 56, h = 16;
+        ctx.fillStyle = bgColor;
+        ctx.beginPath();
+        ctx.roundRect(x + 4, y - h / 2, w, h, 3);
+        ctx.fill();
+        ctx.fillStyle = textColor;
+        ctx.textAlign = 'left';
+        ctx.fillText(text, x + 8, y + 3.5);
+      }
+
+      function paint() {
+        const { ctx, W, H } = setupRetinaCanvas(canvas);
+        ctx.clearRect(0, 0, W, H);
+
+        const pad = { left: 58, right: 66, top: 12, bottom: 24 };
+        const gap = 16;
+        const usableH = H - pad.top - pad.bottom - gap;
+        const priceH = Math.round(usableH * 0.77);
+        const volH = usableH - priceH;
+        const volTop = pad.top + priceH + gap;
+        const plotW = W - pad.left - pad.right;
+
+        let minP = Infinity, maxP = -Infinity, maxVol = 1;
+        candles.forEach(c => {
+          minP = Math.min(minP, c.low, c.stop || c.low, c.ma50 || c.low);
+          maxP = Math.max(maxP, c.high, c.ma20 || c.high, c.ma50 || c.high);
+          maxVol = Math.max(maxVol, c.volume || 0);
+        });
+        const span = Math.max(maxP - minP, minP * 0.02);
+        minP -= span * 0.06;
+        maxP += span * 0.06;
+
+        const stepX = plotW / candles.length;
+        const bodyW = Math.max(2.5, Math.min(9, stepX * 0.64));
+        const xCenter = i => pad.left + (i + 0.5) * stepX;
+        const yPrice = p => pad.top + priceH - ((p - minP) / (maxP - minP)) * priceH;
+        const decimals = maxP >= 100 ? 1 : 3;
+
+        ctx.font = '11px "JetBrains Mono", "SF Mono", monospace';
+        ctx.strokeStyle = cssVar('--grid-line');
+        ctx.fillStyle = cssVar('--ink-3');
+        ctx.lineWidth = 1;
+        for (let g = 0; g <= 4; g++) {
+          const val = minP + (g / 4) * (maxP - minP);
+          const y = Math.round(yPrice(val)) + 0.5;
+          ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(W - pad.right, y); ctx.stroke();
+          ctx.textAlign = 'right';
+          ctx.fillText(val.toFixed(decimals), pad.left - 8, y + 3.5);
+        }
+
+        // Volume separator & label
+        ctx.strokeStyle = cssVar('--border');
+        ctx.beginPath(); ctx.moveTo(pad.left, volTop + 0.5); ctx.lineTo(W - pad.right, volTop + 0.5); ctx.stroke();
+        ctx.font = '10px "JetBrains Mono", "SF Mono", monospace';
+        ctx.fillStyle = cssVar('--ink-3');
+        ctx.textAlign = 'left';
+        ctx.fillText('VOLUME', pad.left + 4, volTop - 4);
+
+        const upCol = cssVar('--up');
+        const dnCol = cssVar('--down');
+
+        candles.forEach((c, i) => {
+          const xc = Math.round(xCenter(i)) + 0.5;
+          const isUp = c.close >= c.open;
+          const col = isUp ? upCol : dnCol;
+          const yH = yPrice(c.high), yL = yPrice(c.low);
+          const yO = yPrice(c.open), yC = yPrice(c.close);
+          const topY = Math.min(yO, yC);
+          const bH = Math.max(1.5, Math.abs(yC - yO));
+
+          ctx.strokeStyle = col;
+          ctx.fillStyle = col;
+          ctx.lineWidth = 1;
+          ctx.beginPath(); ctx.moveTo(xc, yH); ctx.lineTo(xc, yL); ctx.stroke();
+
+          if (isUp) {
+            ctx.fillStyle = cssVar('--surface');
+            ctx.fillRect(xc - bodyW / 2, topY, bodyW, bH);
+            ctx.strokeRect(xc - bodyW / 2, topY, bodyW, bH);
+          } else {
+            ctx.fillRect(xc - bodyW / 2, topY, bodyW, bH);
+          }
+
+          const vh = ((c.volume || 0) / maxVol) * volH;
+          ctx.globalAlpha = 0.36;
+          ctx.fillStyle = col;
+          ctx.fillRect(xc - bodyW / 2, volTop + volH - vh, bodyW, vh);
+          ctx.globalAlpha = 1.0;
+        });
+
+        function drawIndicator(key, color, width, dashed = false) {
+          ctx.strokeStyle = color;
+          ctx.lineWidth = width;
+          ctx.setLineDash(dashed ? [4, 3] : []);
+          ctx.beginPath();
+          let started = false;
+          candles.forEach((c, i) => {
+            const v = c[key];
+            if (v === null || v === undefined) return;
+            const x = xCenter(i), y = yPrice(v);
+            if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+          });
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
+        drawIndicator('ma20', cssVar('--gold'), 1.5, false);
+        drawIndicator('ma50', cssVar('--indigo'), 1.5, false);
+        drawIndicator('stop', upCol, 1.15, true);
+
+        // Right-Axis Floating Price Callout Tags (Latest Close & ATR Stop)
+        const lastC = candles[candles.length - 1];
+        const rightEdge = W - pad.right;
+        if (lastC.stop) {
+          drawRightTag(ctx, rightEdge, yPrice(lastC.stop), lastC.stop.toFixed(decimals), cssVar('--up-soft'), upCol);
+        }
+        drawRightTag(
+          ctx,
+          rightEdge,
+          yPrice(lastC.close),
+          lastC.close.toFixed(decimals),
+          lastC.close >= lastC.open ? upCol : dnCol,
+          '#ffffff'
+        );
+
+        ctx.font = '11px "JetBrains Mono", "SF Mono", monospace';
+        ctx.fillStyle = cssVar('--ink-3');
+        ctx.textAlign = 'center';
+        for (let t = 0; t <= 5; t++) {
+          const idx = Math.round((t / 5) * (candles.length - 1));
+          const x = Math.min(rightEdge - 28, Math.max(pad.left + 28, xCenter(idx)));
+          ctx.fillText(candles[idx].date, x, H - 6);
+        }
+
+        if (hoverIdx >= 0 && hoverIdx < candles.length) {
+          const c = candles[hoverIdx];
+          const hx = Math.round(xCenter(hoverIdx)) + 0.5;
+          const hy = Math.round(yPrice(c.close)) + 0.5;
+          ctx.strokeStyle = cssVar('--crosshair');
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath(); ctx.moveTo(hx, pad.top); ctx.lineTo(hx, H - pad.bottom); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(pad.left, hy); ctx.lineTo(rightEdge, hy); ctx.stroke();
+          ctx.setLineDash([]);
+          updateReadout(c);
+        }
+      }
+
+      paint();
+      canvas._repaint = paint;
+      canvas.onmousemove = (ev) => {
+        const rect = canvas.getBoundingClientRect();
+        const padLeft = 58, padRight = 66;
+        const plotW = rect.width - padLeft - padRight;
+        const relX = Math.max(0, Math.min(plotW - 0.1, ev.clientX - rect.left - padLeft));
+        hoverIdx = Math.min(candles.length - 1, Math.max(0, Math.floor((relX / Math.max(plotW, 1)) * candles.length)));
+        paint();
+      };
+      canvas.onmouseleave = () => {
+        hoverIdx = candles.length - 1;
+        paint();
+      };
+    }
+
+    function redrawAllCanvases() {
+      ['canvas-desk-nav', 'canvas-kline', 'canvas-research', 'canvas-replay'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el && el._repaint && el.offsetParent !== null) el._repaint();
+      });
+      if (currentView === 'research' && cachedResearch) loadResearch();
+    }
+
+    window.addEventListener('resize', () => redrawAllCanvases());
     loadOverview();
+    // Pre-hydrate Replay & Gateways in background so View 4 opens instantaneously
+    setTimeout(() => { loadReplayStatus(); loadGateways(); }, 600);
   </script>
 </body>
 </html>

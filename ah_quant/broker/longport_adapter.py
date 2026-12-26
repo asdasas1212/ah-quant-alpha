@@ -146,6 +146,7 @@ class LongPortPaperBroker(BasePaperBroker):
         channel = ""
         hkd_cash = 0.0
         err_msg = ""
+        hkd_frozen = 0.0
         if pkg_installed and has_keys:
             try:
                 ctx = self._trade_ctx()
@@ -155,10 +156,12 @@ class LongPortPaperBroker(BasePaperBroker):
                     for ci in b.cash_infos:
                         if str(ci.currency).upper() == "HKD":
                             hkd_cash = float(ci.available_cash)
+                            hkd_frozen = float(ci.frozen_cash)
                 connected = True
             except Exception as exc:
                 err_msg = str(exc)
 
+        hkd_equity = max(0.0, hkd_cash + hkd_frozen)
         return {
             "broker": "长桥证券官方模拟盘 (LongPort OpenAPI · lb_papertrading)",
             "longport_sdk_installed": pkg_installed,
@@ -166,12 +169,13 @@ class LongPortPaperBroker(BasePaperBroker):
             "connected": connected,
             "account_channel": channel,
             "hkd_available_cash": hkd_cash,
+            "hkd_equity_cash": hkd_equity,
             "error": err_msg,
             "ready": bool(pkg_installed and has_keys and connected),
             "setup_guide": [
-                f"当前状态: {'✅ 已直连长桥官方模拟账户 (' + channel + ')，港元可用现金 HK$' + f'{hkd_cash:,.2f}' if connected else '待配置 Access Token'}",
-                "A股信号自动路由至港交所挂牌对应 A股ETF / H股双上市标的（如 600036.SH -> 3968.HK 招商银行, 600519.SH -> 2822.HK 南方A50）",
-                "内置实盘隔离安全锁：仅允许在 account_channel 含 'paper' 的模拟账户通道下单",
+                f"通道状态: {'已直连官方模拟账户 (' + channel + ') · 港元模拟本金 HK$' + f'{min(self.budget_hkd, hkd_equity):,.2f}' if connected else '待配置 Access Token'}",
+                "跨市场路由: A股信号自动映射至港交所挂牌对应 H股 / A股核心ETF (如 600036.SH → 3968.HK, 600519.SH → 2822.HK)",
+                "实盘隔离锁: 强制校验 account_channel 含 'paper' 模拟标识方可提交委托，严防误触实盘资金",
             ],
         }
 
