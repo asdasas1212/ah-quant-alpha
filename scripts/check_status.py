@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from ah_quant.broker.local_paper import LocalPaperBroker
+from ah_quant.broker.longport_adapter import LongPortPaperBroker
 from ah_quant.data.market_data import MarketDataProvider
 
 
@@ -71,8 +72,27 @@ def main() -> None:
     quotes = provider.fetch_live_quotes()
     live_prices = {s: q.price for s, q in quotes.items() if q.price > 0}
     print(f"实时汇率 HKDCNY = {fx:.4f} | Web 可视化终端: http://127.0.0.1:8688\n")
+
+    lp = LongPortPaperBroker()
+    if lp.is_configured():
+        s = lp.get_account_summary(live_prices, fx)
+        orders = lp.get_orders(fx_hkdcny=fx)
+        print("=" * 88)
+        print(f"🏛️  {s.broker_name}")
+        print("=" * 88)
+        print(
+            f"策略分配额度(折合CNY): ¥{s.total_equity_cny:,.2f} (HK${lp.budget_hkd:,.2f}) | "
+            f"当前持仓数: {s.position_count} | 官方在途/预埋委托单: {len(orders)} 笔"
+        )
+        for o in orders:
+            print(
+                f"  • [官方单号 #{o['order_id']}] {o['side']:4s} {o['symbol']:8s} ({o['name']}) "
+                f"{o['qty']:6d}股 @ {o['ref_price']:.3f} HKD | 状态: {o.get('raw_status', o['status'])} | {o['reason']}"
+            )
+        print()
+
     print_account_report("walkforward_90d", "近90交易日实盘级走步模拟账本", live_prices, fx)
-    print_account_report("live_paper", "全新百万实时盯盘模拟账户", live_prices, fx)
+    print_account_report("live_paper", "本地全新百万对比模拟账户", live_prices, fx)
 
 
 if __name__ == "__main__":

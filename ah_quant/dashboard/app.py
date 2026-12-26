@@ -44,15 +44,33 @@ def serve_index():
 
 
 @app.get("/api/overview")
-def api_overview(account_id: str = Query("walkforward_90d", pattern="^(walkforward_90d|live_paper)$")):
+def api_overview(
+    account_id: str = Query("longport_paper", pattern="^(longport_paper|walkforward_90d|live_paper)$")
+):
     fx = _provider.fetch_fx_hkdcny()
     quotes = _provider.fetch_live_quotes()
     live_prices = {s: q.price for s, q in quotes.items() if q.price > 0}
-    broker = LocalPaperBroker(account_id=account_id)
-    summary = broker.get_account_summary(live_prices, fx)
-    positions = broker.get_positions(live_prices, fx)
-    orders = broker.get_orders(limit=60)
-    nav_history = broker.get_nav_history()
+
+    lp = LongPortPaperBroker()
+    if account_id == "longport_paper" and lp.is_configured():
+        summary = lp.get_account_summary(live_prices, fx)
+        positions = lp.get_positions(live_prices, fx)
+        orders = lp.get_orders(fx_hkdcny=fx)
+        nav_history = [
+            {
+                "trade_date": dt.date.today().isoformat(),
+                "total_equity_cny": summary.total_equity_cny,
+                "total_return_pct": summary.total_return_pct,
+                "benchmark_return_pct": 0.0,
+            }
+        ]
+    else:
+        fallback_id = "walkforward_90d" if account_id == "longport_paper" else account_id
+        broker = LocalPaperBroker(account_id=fallback_id)
+        summary = broker.get_account_summary(live_prices, fx)
+        positions = broker.get_positions(live_prices, fx)
+        orders = broker.get_orders(limit=60)
+        nav_history = broker.get_nav_history()
 
     heartbeat = {}
     if HEARTBEAT_FILE.exists():
@@ -123,7 +141,7 @@ def api_brokers():
     lp_health = LongPortPaperBroker().check_gateway_health()
     return JSONResponse(
         {
-            "active_mode": "local_paper",
+            "active_mode": "longport" if lp_health.get("ready") else "local_paper",
             "local_engine": {
                 "broker": "本地机构级 A+H 高仿真模拟撮合引擎 (SQLite 持久化)",
                 "ready": True,

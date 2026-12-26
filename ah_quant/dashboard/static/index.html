@@ -206,11 +206,14 @@
     <div id="pane-paper" class="tab-pane active">
       <div class="switcher-bar">
         <div class="seg-group">
-          <button id="btn-acc-wf" class="seg-btn active" onclick="selectAccount('walkforward_90d')">
+          <button id="btn-acc-lp" class="seg-btn active" onclick="selectAccount('longport_paper')">
+            🏛️ 长桥证券官方模拟盘 (LongPort Official · 已直连 lb_papertrading)
+          </button>
+          <button id="btn-acc-wf" class="seg-btn" onclick="selectAccount('walkforward_90d')">
             近90交易日实盘级走步模拟账本 (含逐日真实持仓/T+1/税费与净值)
           </button>
           <button id="btn-acc-live" class="seg-btn" onclick="selectAccount('live_paper')">
-            全新¥100万实时盯盘账户 (已预埋下周一 09:30 开盘自动委托单)
+            本地全新¥100万模拟账本
           </button>
         </div>
         <div>
@@ -403,7 +406,7 @@
   </div>
 
   <script>
-    let currentAccount = 'walkforward_90d';
+    let currentAccount = 'longport_paper';
     let autoPlayTimer = null;
 
     function fmtMoney(v) {
@@ -431,6 +434,7 @@
 
     function selectAccount(accId) {
       currentAccount = accId;
+      document.getElementById('btn-acc-lp').classList.toggle('active', accId === 'longport_paper');
       document.getElementById('btn-acc-wf').classList.toggle('active', accId === 'walkforward_90d');
       document.getElementById('btn-acc-live').classList.toggle('active', accId === 'live_paper');
       loadOverview();

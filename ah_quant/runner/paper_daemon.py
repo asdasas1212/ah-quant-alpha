@@ -24,6 +24,7 @@ from typing import Dict, Optional
 import pandas as pd
 
 from ah_quant.broker.local_paper import LocalPaperBroker
+from ah_quant.broker.longport_adapter import LongPortPaperBroker
 from ah_quant.data.market_data import MarketDataProvider
 from ah_quant.strategy.structural_alpha import AHStructuralAlphaStrategy, StrategyConfig
 from ah_quant.universe import ASSET_BY_SYMBOL, DEFENSIVE_BOND_SYMBOL
@@ -61,6 +62,7 @@ class PaperTradingDaemon:
         self.strategy = AHStructuralAlphaStrategy(self.strat_cfg)
         self.live_broker = LocalPaperBroker("live_paper", self.initial_capital, db_path=db_path)
         self.wf_broker = LocalPaperBroker("walkforward_90d", self.initial_capital, db_path=db_path)
+        self.lp_broker = LongPortPaperBroker(float(self.app_cfg.get("longport_budget_hkd", 1_000_000.0)))
         self.heartbeat_path = RUNTIME_DIR / "daemon_heartbeat.json"
 
     def bootstrap_walkforward_account(self, lookback_sessions: int = 90, force: bool = False) -> dict:
@@ -291,8 +293,19 @@ class PaperTradingDaemon:
                 regime=plan.market_regime,
             )
 
+        lp_submitted = []
+        if self.app_cfg.get("broker_mode") == "longport" and self.lp_broker.is_configured():
+            try:
+                lp_submitted = [
+                    r.to_dict()
+                    for r in self.lp_broker.sync_target_weights(plan.target_weights, fx, today_s)
+                ]
+            except Exception as lp_exc:
+                lp_submitted = [{"error": str(lp_exc)}]
+
         status_payload = {
             "daemon_status": "RUNNING",
+            "broker_mode": self.app_cfg.get("broker_mode", "local_paper"),
             "last_heartbeat": now_dt.isoformat(timespec="seconds"),
             "cn_market_open": cn_open,
             "hk_market_open": hk_open,
@@ -302,6 +315,7 @@ class PaperTradingDaemon:
             "breadth_pct": plan.breadth_pct,
             "swept_orders_count": len(swept_orders),
             "pending_orders_count": len(self.live_broker.get_orders(status="PENDING_OPEN")),
+            "longport_new_orders": len(lp_submitted),
         }
         with open(self.heartbeat_path, "w", encoding="utf-8") as f:
             json.dump(status_payload, f, ensure_ascii=False, indent=2)

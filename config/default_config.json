@@ -1,7 +1,8 @@
 {
   "strategy_name": "AH-Structural-MultiFactor-Alpha",
   "initial_capital_cny": 1000000.0,
-  "broker_mode": "local_paper",
+  "broker_mode": "longport",
+  "longport_budget_hkd": 1000000.0,
   "dashboard_host": "127.0.0.1",
   "dashboard_port": 8688,
   "poll_interval_seconds": 30,
@@ -24,6 +25,7 @@
   },
   "longport": {
     "env": "paper",
+    "http_url": "https://openapi.longportapp.com",
     "note": "Set LONGPORT_APP_KEY, LONGPORT_APP_SECRET, LONGPORT_ACCESS_TOKEN in .env"
   }
 }
