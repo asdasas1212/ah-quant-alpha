@@ -131,10 +131,17 @@ class MarketDataProvider:
                 prev_close = _safe_float(parts[4]) or price
                 open_p = _safe_float(parts[5]) or price
                 vol = _safe_float(parts[6])
-                raw_bid = _safe_float(parts[9]) or price
-                raw_ask = _safe_float(parts[19]) or price
-                bid1 = min(raw_bid, raw_ask) if (raw_bid > 0 and raw_ask > 0) else price
-                ask1 = max(raw_bid, raw_ask) if (raw_bid > 0 and raw_ask > 0) else price
+                raw_bid = _safe_float(parts[9])
+                raw_ask = _safe_float(parts[19])
+                if raw_bid > 0 and raw_ask > 0:
+                    bid1 = min(raw_bid, raw_ask)
+                    ask1 = max(raw_bid, raw_ask)
+                elif raw_bid == 0.0 and raw_ask == 0.0:
+                    # Off-hours / pre-open quote snapshot where both sides are 0
+                    bid1, ask1 = price, price
+                else:
+                    # Limit-up (ask1==0) or Limit-down (bid1==0): preserve 0.0 on the locked side
+                    bid1, ask1 = raw_bid, raw_ask
                 high_p = _safe_float(parts[33]) or price
                 low_p = _safe_float(parts[34]) or price
                 ts = parts[30].strip()
@@ -205,10 +212,17 @@ class MarketDataProvider:
                 prev_c = _safe_float(parts[4]) or price
                 open_p = _safe_float(parts[5]) or price
                 vol = _safe_float(parts[6])
-                raw_bid = _safe_float(parts[9]) or price
-                raw_ask = _safe_float(parts[19]) or price
-                bid1 = min(raw_bid, raw_ask) if (raw_bid > 0 and raw_ask > 0) else price
-                ask1 = max(raw_bid, raw_ask) if (raw_bid > 0 and raw_ask > 0) else price
+                raw_bid = _safe_float(parts[9])
+                raw_ask = _safe_float(parts[19])
+                if raw_bid > 0 and raw_ask > 0:
+                    bid1 = min(raw_bid, raw_ask)
+                    ask1 = max(raw_bid, raw_ask)
+                elif raw_bid == 0.0 and raw_ask == 0.0:
+                    # Off-hours / pre-open quote snapshot where both sides are 0
+                    bid1, ask1 = price, price
+                else:
+                    # Limit-up (ask1==0) or Limit-down (bid1==0): preserve 0.0 on the locked side
+                    bid1, ask1 = raw_bid, raw_ask
                 high_p = _safe_float(parts[33]) or price
                 low_p = _safe_float(parts[34]) or price
                 ts = parts[30].strip()
@@ -271,7 +285,7 @@ class MarketDataProvider:
                     if len(b) >= 6:
                         rows[b[0]] = (float(b[1]), float(b[2]), float(b[3]), float(b[4]), float(b[5]))
 
-            # Supplement latest trading day if ETF qfqday lags by 1 session
+            # Supplement latest trading day if ETF qfqday lags by 1 session (verify split/dividend factor continuity first)
             recent_start = (dt.date.today() - dt.timedelta(days=15)).isoformat()
             url_recent = (
                 f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
@@ -279,9 +293,16 @@ class MarketDataProvider:
             )
             resp_recent = self._session.get(url_recent, timeout=8).json()
             d_rec = resp_recent.get("data", {}).get(spec.code, {})
-            for b in (d_rec.get("day") or []):
-                if len(b) >= 6 and b[0] not in rows:
-                    rows[b[0]] = (float(b[1]), float(b[2]), float(b[3]), float(b[4]), float(b[5]))
+            raw_days = [b for b in (d_rec.get("day") or []) if len(b) >= 6]
+            adj_ratio = 1.0
+            for b in reversed(raw_days):
+                if b[0] in rows and float(b[2]) > 0:
+                    adj_ratio = rows[b[0]][1] / float(b[2])
+                    break
+            if 0.998 <= adj_ratio <= 1.002:
+                for b in raw_days:
+                    if b[0] not in rows:
+                        rows[b[0]] = (float(b[1]), float(b[2]), float(b[3]), float(b[4]), float(b[5]))
         except Exception:
             rows = self._fallback_akshare(spec, start_date, today_str)
 
@@ -399,6 +420,16 @@ class MarketDataProvider:
         ]
         df = pd.DataFrame(records).set_index("date").sort_index()
         df = df[df["close"] > 0]
+        # Auto-heal any unadjusted integer stock-split discontinuities in HK ETF/stock feeds (e.g. 1-for-5 or 1-for-3 split)
+        if len(df) > 2:
+            closes = df["close"].values
+            for k in range(len(df) - 1, 0, -1):
+                ratio = closes[k - 1] / max(closes[k], 1e-9)
+                nearest_int = round(ratio)
+                if nearest_int in (2, 3, 4, 5, 10) and abs(ratio - nearest_int) / nearest_int < 0.08:
+                    df.iloc[:k, df.columns.get_indexer(["open", "close", "high", "low"])] /= float(nearest_int)
+                    df.iloc[:k, df.columns.get_loc("volume")] *= float(nearest_int)
+                    closes = df["close"].values
         df.to_csv(csv_path)
         return df.loc[start_date:today_str]
 
@@ -448,6 +479,24 @@ class MarketDataProvider:
                 return dt.datetime.combine(d, dt.time(13, 0)).isoformat(timespec="seconds")
         nxt_d = dt.date.fromisoformat(cls.next_trading_day_str(d, market))
         return dt.datetime.combine(nxt_d, dt.time(9, 30)).isoformat(timespec="seconds")
+
+    @classmethod
+    def upcoming_session_date_str(cls, now: Optional[dt.datetime] = None, market: str = "HK") -> str:
+        """Return target session date for pre-open order queueing (includes today if before 09:30 on a trading day)."""
+        now_dt = now or dt.datetime.now()
+        hm = now_dt.hour * 100 + now_dt.minute
+        if cls.is_trading_day(market, now_dt.date()) and hm < 930:
+            return now_dt.date().isoformat()
+        return cls.next_trading_day_str(now_dt.date(), market)
+
+    @classmethod
+    def is_intraday_break(cls, now: Optional[dt.datetime] = None) -> bool:
+        """Return True during midday lunch break (`11:30-13:00` CN or `12:00-13:00` HK) on active trading days."""
+        now_dt = now or dt.datetime.now()
+        hm = now_dt.hour * 100 + now_dt.minute
+        cn_mid = cls.is_trading_day("CN", now_dt.date()) and (930 <= hm < 1500) and not cls.is_market_open("CN", now_dt)
+        hk_mid = cls.is_trading_day("HK", now_dt.date()) and (930 <= hm < 1600) and not cls.is_market_open("HK", now_dt)
+        return bool(cn_mid or hk_mid)
 
     @classmethod
     def is_market_open(cls, market: str, now: Optional[dt.datetime] = None) -> bool:

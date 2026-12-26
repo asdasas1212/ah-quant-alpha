@@ -192,12 +192,116 @@ def test_feishu_notifier_dedup_and_fill_transition(tmp_path: Path):
     res = notifier.send_card("Test", "Body", dedup_key="k1")
     assert res["skipped"] is True
 
-    # Verify fill state tracker records order IDs idempotently even when disabled
+    # Verify fill state tracker records order IDs idempotently when delivered or skipped-dedup
+    env_p.write_text("FEISHU_NOTIFY_ENABLED=true\n", encoding="utf-8")
+    notifier_fail = FeishuNotifier(state_path=tmp_path / "notify_fail.json", env_path=env_p)
+    # Force unconfigured target -> ok=False -> MUST NOT commit order_id so next retry can still deliver!
+    notifier_fail._reload_config = lambda: {
+        "enabled": True,
+        "webhook_url": "",
+        "user_open_id": "",
+        "chat_id": "",
+        "lark_cli_bin": "",
+    }
     orders = [
         {"order_id": "ORD-1", "status": "FILLED", "side": "BUY", "symbol": "3110.HK", "name": "GX恒生股息", "qty": 2300, "fill_price": 29.62, "net_cash_delta_cny": -58000.0},
     ]
-    r1 = notifier.detect_and_notify_fills(orders, "长桥测试")
-    assert r1 is not None
-    # Calling a second time with the exact same filled order must return None (no duplicate spam!)
-    r2 = notifier.detect_and_notify_fills(orders, "长桥测试")
-    assert r2 is None
+    r_fail = notifier_fail.detect_and_notify_fills(orders, "长桥测试")
+    assert r_fail is not None and r_fail["ok"] is False
+    # Retry after failure must STILL detect ORD-1 (not lost!)
+    r_retry = notifier_fail.detect_and_notify_fills(orders, "长桥测试")
+    assert r_retry is not None
+
+
+def test_midday_lunch_break_and_future_trade_date_guard(tmp_path: Path):
+    """Midday lunch break (12:15) must be distinguished from market close, and future orders must not fire at 13:00."""
+    assert MarketDataProvider.is_intraday_break(dt.datetime(2026, 12, 28, 12, 15)) is True
+    assert MarketDataProvider.is_intraday_break(dt.datetime(2026, 12, 28, 16, 30)) is False
+    assert MarketDataProvider.upcoming_session_date_str(dt.datetime(2026, 12, 28, 8, 45), "HK") == "2026-12-28"
+    assert MarketDataProvider.upcoming_session_date_str(dt.datetime(2026, 12, 28, 16, 30), "HK") == "2026-12-29"
+
+    broker = LocalPaperBroker("lunch_test", 200_000.0, db_path=tmp_path / "lunch.db")
+    broker.place_order(
+        symbol="00700.HK",
+        side="BUY",
+        qty=100,
+        market_price=400.0,
+        fx_hkdcny=0.85,
+        trade_date="2026-12-29",
+        queue_if_closed=True,
+        is_market_open=False,
+    )
+    # Sweeping at 13:00 on 2026-12-28 must NOT prematurely execute an order scheduled for 2026-12-29!
+    swept_early = broker.sweep_pending_orders({"00700.HK": 400.0}, {"00700.HK": 398.0}, 0.85, "2026-12-28", {"HK"})
+    assert len(swept_early) == 0
+    swept_due = broker.sweep_pending_orders({"00700.HK": 400.0}, {"00700.HK": 398.0}, 0.85, "2026-12-29", {"HK"})
+    assert len(swept_due) == 1 and swept_due[0].status == "FILLED"
+
+
+def test_longport_fx_accounting_identity_and_utc_timestamp(tmp_path: Path):
+    """Assets == Equity must hold strictly under +/-5% FX shifts, and UTC timestamps must not falsely trigger 60s chase."""
+    from ah_quant.broker.longport_adapter import CN_TO_HK_PROXY, format_lp_timestamp
+
+    # 14-to-14 collision-free proxy bijection check
+    lp_targets = [v.lp_symbol for v in CN_TO_HK_PROXY.values()]
+    assert len(lp_targets) == 14 and len(set(lp_targets)) == 14
+
+    # UTC timestamp 01:30:05Z == 09:30:05+08:00 -> elapsed at 09:30:10+08:00 is 5s (< 60s), NOT 28,805s!
+    utc_dt = dt.datetime(2026, 12, 28, 1, 30, 5, tzinfo=dt.timezone.utc)
+    iso_hk = format_lp_timestamp(utc_dt)
+    assert iso_hk.endswith("+08:00")
+    tracker = OrderChaseTracker(state_path=tmp_path / "utc_chase.json")
+    now_930_10 = dt.datetime(2026, 12, 28, 9, 30, 10, tzinfo=dt.timezone(dt.timedelta(hours=8))).timestamp()
+    entry = tracker.get_entry("ORD-UTC", "3968.HK", "BUY", "STOCK", 54.0, submitted_at_str=iso_hk, now_ts=now_930_10)
+    assert tracker.should_chase(entry, raw_status="New", now_ts=now_930_10) is False
+
+    # FX shift accounting check: Cash + Positions == Equity
+    lp = LongPortPaperBroker(budget_cny=200_000.0, sleeve_state_path=tmp_path / "fx_sleeve.json")
+    lp.reconcile_sleeve_equity(1_000_000.0, 0.0, 0.0, False, fx_hkdcny=0.85, trade_date="2026-12-26")
+    for fx_test in (0.85, 0.89, 0.81):
+        led = lp.reconcile_sleeve_equity(1_005_000.0, 230_000.0, 0.0, True, fx_hkdcny=fx_test, trade_date="2026-12-28")
+        assert abs((led["cash_cny"] + led["positions_value_cny"]) - led["total_equity_cny"]) <= 0.05
+
+
+def test_guardian_cumulative_existing_holdings_and_circuit_breaker():
+    """PreTradeRiskGuardian must cap (existing + new) <= 32% single-name and halt risk buys on -2.5% circuit breaker."""
+    from ah_quant.risk.guardian import PreTradeRiskGuardian
+
+    g = PreTradeRiskGuardian()
+    # Already holding HK$60,000 (30%) of 3110.HK on HK$200,000 equity -> max new buy is 2% (HK$4,000), NOT another 30%!
+    approved = g.enforce_sequential_cash_cap(
+        [{"lp_symbol": "3110.HK", "category": "DIVIDEND", "price": 20.0, "lot_size": 50, "qty": 3000, "is_cash_anchor": False}],
+        available_cash=140_000.0,
+        total_equity=200_000.0,
+        current_symbol_notional={"3110.HK": 60_000.0},
+    )
+    new_notional = sum(x["qty"] * x["price"] for x in approved)
+    assert 60_000.0 + new_notional <= 200_000.0 * 0.32 + 1e-6
+
+    # Intraday -2.8% loss triggers circuit breaker: blocks risk entry, permits cash anchor
+    cb_approved = g.enforce_sequential_cash_cap(
+        [
+            {"lp_symbol": "3110.HK", "category": "DIVIDEND", "price": 20.0, "lot_size": 50, "qty": 500, "is_cash_anchor": False},
+            {"lp_symbol": "3053.HK", "category": "BOND", "price": 1200.0, "lot_size": 1, "qty": 10, "is_cash_anchor": True},
+        ],
+        available_cash=50_000.0,
+        total_equity=200_000.0,
+        daily_return_pct=-2.80,
+    )
+    assert [x["lp_symbol"] for x in cb_approved] == ["3053.HK"]
+
+
+def test_ratchet_stop_and_exact_cn_limit_rounding(tmp_path: Path):
+    """Trailing stop must ratchet monotonically upward, and low-priced CN stock 3.34 -> 3.67 limit-up must block buy."""
+    broker = LocalPaperBroker("ratchet_test", 200_000.0, db_path=tmp_path / "ratchet.db")
+    # prev_close=3.34 -> exact 10% limit-up rounded to 0.01 is 3.67 -> buy at 3.67 must REJECT!
+    rej = broker.place_order("600900.SH", "BUY", 100, 3.67, 0.85, "2026-12-28", prev_close=3.34)
+    assert rej.status == "REJECTED"
+
+    ok = broker.place_order("600036.SH", "BUY", 100, 38.0, 0.85, "2026-12-28", prev_close=37.5, stop_price=35.0)
+    assert ok.status == "FILLED"
+    broker.ratchet_stop_prices({"600036.SH": 37.2})
+    broker.ratchet_stop_prices({"600036.SH": 36.0})  # Must NOT move stop downward!
+    pos = broker.get_positions({"600036.SH": 39.0}, 0.85)[0]
+    assert pos.stop_price == 37.2
+

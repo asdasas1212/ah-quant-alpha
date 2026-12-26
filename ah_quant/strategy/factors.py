@@ -1,11 +1,12 @@
 """
-Multi-Horizon Cross-Market Factor Library for A+H Quantitative Strategy.
+Multi-Horizon Cross-Market Factor Library for A+H Quantitative Strategy (v2).
 
 Factors computed strictly from causal historical data up to bar `t` (zero lookahead):
 - Risk-Adjusted Momentum (10d, 20d, 60d return / realized annualized volatility)
 - Kaufman Trend Efficiency Ratio (20d directional displacement / cumulative path length)
-- Dual Moving Average Structure (MA20, MA50)
-- Wilder RSI-14 (overbought blow-off filter)
+- Chaikin Money Flow (`CMF-20` causal volume-price accumulation/distribution confirmation)
+- Short-Horizon Blow-Off Overheat Guard (5d vertical surge & MA20 extension penalty)
+- Dual Moving Average Structure (MA20, MA50) & Wilder RSI-14
 - Wilder ATR-14 & 15-Day Rolling High (Chandelier trailing stop anchor)
 - Cross-Market Breadth Thermometer (% of A+H risk equities above MA20 & MA50)
 """
@@ -13,7 +14,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, asdict
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -40,6 +41,8 @@ class AssetFactorRow:
     efficiency20: float
     trend_qualified: bool
     composite_score: float
+    cmf20: float = 0.0
+    ret5_pct: float = 0.0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -82,13 +85,34 @@ def calc_atr(high: pd.DataFrame, low: pd.DataFrame, close: pd.DataFrame, period:
     return tr.ewm(alpha=1.0 / period, adjust=False).mean()
 
 
+def calc_cmf(
+    high: pd.DataFrame,
+    low: pd.DataFrame,
+    close: pd.DataFrame,
+    volume: Optional[pd.DataFrame],
+    period: int = 20,
+) -> pd.DataFrame:
+    """Causal Chaikin Money Flow (CMF-20) with typhoon/halt zero-volume sanitization."""
+    if volume is None:
+        return pd.DataFrame(0.0, index=close.index, columns=close.columns)
+    clean_vol = volume.where(volume > 0, np.nan).ffill().fillna(0.0)
+    hl_range = (high - low).replace(0.0, np.nan)
+    mfm = (((close - low) - (high - close)) / hl_range).fillna(0.0).clip(-1.0, 1.0)
+    vol_sum = clean_vol.rolling(period).sum().replace(0.0, np.nan)
+    return ((mfm * clean_vol).rolling(period).sum() / vol_sum).fillna(0.0).clip(-1.0, 1.0)
+
+
 def compute_factor_panels(
-    high_df: pd.DataFrame, low_df: pd.DataFrame, close_df: pd.DataFrame
+    high_df: pd.DataFrame,
+    low_df: pd.DataFrame,
+    close_df: pd.DataFrame,
+    vol_df: Optional[pd.DataFrame] = None,
 ) -> Dict[str, pd.DataFrame]:
     """Vectorized causal factor computation across full date x symbol matrix."""
     rets = close_df.pct_change()
     vol20 = (rets.rolling(20).std() * math.sqrt(250.0)).clip(lower=0.09)
     vol60 = (rets.rolling(60).std() * math.sqrt(250.0)).clip(lower=0.09)
+    mom5 = close_df.pct_change(5)
     mom10 = close_df.pct_change(10)
     mom20 = close_df.pct_change(20)
     mom60 = close_df.pct_change(60)
@@ -99,10 +123,12 @@ def compute_factor_panels(
     roll_high15 = high_df.rolling(15).max()
     abs_path20 = close_df.diff().abs().rolling(20).sum()
     eff20 = ((close_df - close_df.shift(20)).abs() / abs_path20.replace(0.0, np.nan)).fillna(0.3)
+    cmf20 = calc_cmf(high_df, low_df, close_df, vol_df, 20)
 
     return {
         "vol20": vol20,
         "vol60": vol60,
+        "mom5": mom5,
         "mom10": mom10,
         "mom20": mom20,
         "mom60": mom60,
@@ -112,6 +138,7 @@ def compute_factor_panels(
         "atr14": atr14,
         "roll_high15": roll_high15,
         "eff20": eff20,
+        "cmf20": cmf20,
     }
 
 
@@ -128,7 +155,11 @@ def score_single_asset(
     eff_v: float,
     rsi_v: float,
     is_incumbent: bool = False,
-    max_entry_rsi: float = 82.0,
+    max_entry_rsi: float = 78.0,
+    r5: float = 0.0,
+    cmf_v: float = 0.0,
+    min_entry_cmf: float = -0.25,
+    extra_friction_penalty: float = 0.0,
 ) -> tuple[bool, float]:
     """Return (trend_qualified, composite_alpha_score) for a candidate asset."""
     spec = ASSET_BY_SYMBOL[symbol]
@@ -137,16 +168,24 @@ def score_single_asset(
     if any(pd.isna(x) for x in (close_v, ma20_v, ma50_v, r20, r60, v20, v60)):
         return False, -99.0
 
-    # Absolute Dual-Horizon Trend Filter: above MA50 & holding near/above MA20 & positive medium-term drift
+    r5_clean = 0.0 if pd.isna(r5) else float(r5)
+    cmf_clean = 0.0 if pd.isna(cmf_v) else float(cmf_v)
+
+    # Absolute Dual-Horizon Trend Filter + Anti-Distribution Entry Filter (RSI <= 78 & CMF20 >= -0.25)
     qualified = (
         close_v >= ma50_v
         and close_v >= ma20_v * 0.985
         and (0.6 * r20 + 0.4 * r60) > 0.0
-        and (is_incumbent or rsi_v <= max_entry_rsi)
+        and (is_incumbent or (rsi_v <= max_entry_rsi and cmf_clean >= min_entry_cmf))
     )
 
-    friction_adj = -0.10 if (spec.market == "HK" and spec.asset_type == "STOCK") else 0.0
+    friction_adj = (-0.10 if (spec.market == "HK" and spec.asset_type == "STOCK") else 0.0) + float(extra_friction_penalty)
     incumbent_bonus = 0.15 if is_incumbent else 0.0
+    blowoff_penalty = (
+        2.0 * max(0.0, r5_clean - 0.11)
+        + 1.5 * max(0.0, close_v / max(ma20_v, 1e-6) - 1.13)
+        - 0.10 * cmf_clean
+    )
     raw_score = (
         0.45 * (r20 / max(v20, 0.09))
         + 0.35 * (r60 / max(v60, 0.09))
@@ -154,8 +193,10 @@ def score_single_asset(
         + 0.25 * eff_v
         + friction_adj
         + incumbent_bonus
+        - blowoff_penalty
     )
-    return bool(qualified and raw_score > 0.10), round(float(raw_score), 4)
+    min_score = 0.0 if is_incumbent else 0.10
+    return bool(qualified and raw_score > min_score), round(float(raw_score), 4)
 
 
 def compute_factor_snapshot(
@@ -165,16 +206,22 @@ def compute_factor_snapshot(
     as_of_idx: int = -1,
     incumbents: set[str] | None = None,
     atr_stop_mult: float = 3.0,
-    max_entry_rsi: float = 82.0,
+    max_entry_rsi: float = 78.0,
+    vol_df: Optional[pd.DataFrame] = None,
+    cooldown_symbols: Optional[set[str]] = None,
+    min_entry_cmf: float = -0.25,
+    extra_friction_by_symbol: Optional[Dict[str, float]] = None,
 ) -> FactorSnapshot:
     """Build full human-inspectable factor ranking & regime thermometer as of `as_of_idx`."""
     inc = incumbents or set()
-    panels = compute_factor_panels(high_df, low_df, close_df)
+    cd_set = cooldown_symbols or set()
+    extra_fric = extra_friction_by_symbol or {}
+    panels = compute_factor_panels(high_df, low_df, close_df, vol_df=vol_df)
     dt = close_df.index[as_of_idx]
 
     equity_syms = [s for s in close_df.columns if ASSET_BY_SYMBOL[s].category not in ("BOND", "GOLD")]
-    above20 = sum(1 for s in equity_syms if close_df.at[dt, s] > panels["ma20"].at[dt, s]) / len(equity_syms)
-    above50 = sum(1 for s in equity_syms if close_df.at[dt, s] > panels["ma50"].at[dt, s]) / len(equity_syms)
+    above20 = sum(1 for s in equity_syms if close_df.at[dt, s] >= panels["ma20"].at[dt, s]) / len(equity_syms)
+    above50 = sum(1 for s in equity_syms if close_df.at[dt, s] >= panels["ma50"].at[dt, s]) / len(equity_syms)
     breadth = 0.5 * above20 + 0.5 * above50
     if breadth >= 0.55:
         regime = "BULL_EXPANSION"
@@ -189,6 +236,7 @@ def compute_factor_snapshot(
         c = float(close_df.at[dt, sym])
         m20 = float(panels["ma20"].at[dt, sym])
         m50 = float(panels["ma50"].at[dt, sym])
+        r5 = float(panels["mom5"].at[dt, sym])
         r10 = float(panels["mom10"].at[dt, sym])
         r20 = float(panels["mom20"].at[dt, sym])
         r60 = float(panels["mom60"].at[dt, sym])
@@ -198,12 +246,33 @@ def compute_factor_snapshot(
         atr_v = float(panels["atr14"].at[dt, sym])
         rh15 = float(panels["roll_high15"].at[dt, sym])
         eff_v = float(panels["eff20"].at[dt, sym])
+        cmf_v = float(panels["cmf20"].at[dt, sym])
 
-        qual, score = score_single_asset(
-            sym, c, m20, m50, r10, r20, r60, v20, v60, eff_v, rsi_v,
-            is_incumbent=(sym in inc), max_entry_rsi=max_entry_rsi
-        )
         chand_stop = max(rh15 - atr_stop_mult * atr_v, m50 * 0.975) if pd.notna(rh15) and pd.notna(m50) else c * 0.92
+        is_inc = sym in inc
+        qual, score = score_single_asset(
+            sym,
+            c,
+            m20,
+            m50,
+            r10,
+            r20,
+            r60,
+            v20,
+            v60,
+            eff_v,
+            rsi_v,
+            is_incumbent=is_inc,
+            max_entry_rsi=max_entry_rsi,
+            r5=r5,
+            cmf_v=cmf_v,
+            min_entry_cmf=min_entry_cmf,
+            extra_friction_penalty=extra_fric.get(sym, 0.0),
+        )
+        # Hard Chandelier Stop & Cooldown Enforcement (parity with historical backtest engine!)
+        if sym in cd_set or (pd.notna(atr_v) and atr_v > 0 and c < chand_stop):
+            qual = False
+
         rows.append(
             AssetFactorRow(
                 symbol=sym,
@@ -223,6 +292,8 @@ def compute_factor_snapshot(
                 efficiency20=round(eff_v, 3) if pd.notna(eff_v) else 0.0,
                 trend_qualified=qual,
                 composite_score=score,
+                cmf20=round(cmf_v, 3) if pd.notna(cmf_v) else 0.0,
+                ret5_pct=round(r5 * 100, 2) if pd.notna(r5) else 0.0,
             )
         )
 

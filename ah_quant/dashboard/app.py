@@ -28,15 +28,18 @@ from ah_quant.backtest.engine import run_full_empirical_suite
 from ah_quant.broker.futu_adapter import FutuPaperBroker
 from ah_quant.broker.local_paper import LocalPaperBroker
 from ah_quant.broker.longport_adapter import (
-    CN_TO_HK_PROXY,
+    LP_CASH_ANCHOR_SYMBOL,
+    LP_EXTRA_STAMP_FRICTION,
+    LP_SYMBOL_META,
+    LP_TO_CANONICAL_SYMBOL,
     LongPortPaperBroker,
     compute_hk_proxy_chandelier_stops,
 )
 from ah_quant.data.market_data import MarketDataProvider
 from ah_quant.notify.feishu import get_notifier
 from ah_quant.risk.guardian import compute_portfolio_risk_report
-from ah_quant.runner.paper_daemon import InteractiveReplaySession, PaperTradingDaemon
-from ah_quant.strategy.factors import calc_atr, calc_rsi
+from ah_quant.runner.paper_daemon import InteractiveReplaySession, PaperTradingDaemon, build_strategy_config, load_app_config
+from ah_quant.strategy.factors import calc_cmf, calc_rsi
 from ah_quant.strategy.structural_alpha import AHStructuralAlphaStrategy, StrategyConfig
 from ah_quant.universe import ASSET_BY_SYMBOL, UNIVERSE
 
@@ -49,14 +52,8 @@ app = FastAPI(title="AH-Quant-Alpha Institutional Terminal", version="2.0.0")
 _provider = MarketDataProvider()
 _replay = InteractiveReplaySession()
 
-# Reverse lookup from LongPort HKEx proxy ticker (e.g. "3968.HK") back to canonical universe symbol ("600036.SH")
-_HK_PROXY_TO_CANONICAL: Dict[str, str] = {}
-for _cn_sym, _proxy in CN_TO_HK_PROXY.items():
-    _HK_PROXY_TO_CANONICAL.setdefault(_proxy.lp_symbol, _cn_sym)
-for _spec in UNIVERSE:
-    if _spec.market == "HK":
-        _code, _exch = _spec.symbol.split(".")
-        _HK_PROXY_TO_CANONICAL[f"{int(_code)}.HK"] = _spec.symbol
+# Exact 1-to-1 reverse lookup from LongPort HKEx proxy ticker back to canonical universe symbol
+_HK_PROXY_TO_CANONICAL: Dict[str, str] = dict(LP_TO_CANONICAL_SYMBOL)
 
 
 def _enrich_nav_with_drawdown(nav_rows: List[dict]) -> List[dict]:
@@ -175,7 +172,7 @@ def api_overview(
     is_new_inception = False
     if account_id == "longport_paper" and lp.is_configured():
         summary = lp.get_account_summary(live_prices, fx)
-        positions = [p.to_dict() for p in lp.get_positions(live_prices, fx)]
+        positions = [p.to_dict() for p in lp.get_positions(live_prices, fx, sleeve_equity_cny=summary.total_equity_cny)]
         orders = lp.get_orders(fx_hkdcny=fx)
         # Provide walk-forward 90d curve as pre-inception strategy trajectory when official account is on Day 0
         wf_nav = LocalPaperBroker(account_id="walkforward_90d").get_nav_history()
@@ -264,19 +261,44 @@ def api_kline(symbol: str, bars: int = Query(120, ge=40, le=360)):
 
     canon = _HK_PROXY_TO_CANONICAL.get(symbol, symbol)
     spec = ASSET_BY_SYMBOL.get(canon)
-    if not spec:
+    lp_meta = LP_SYMBOL_META.get(symbol)
+    if not spec and not lp_meta:
         raise HTTPException(status_code=404, detail=f"Unknown symbol: {symbol}")
 
-    df = _provider.load_daily_history(spec, start_date="2023-01-01", refresh=False)
+    # If user clicked a LongPort HKEx proxy ticker (e.g. 3070.HK / 2845.HK / 3173.HK), render its actual HKEx K-line!
+    if lp_meta and symbol not in ASSET_BY_SYMBOL:
+        df = _provider.load_proxy_daily_history(lp_meta.tencent_code, lp_meta.lp_symbol, start_date="2023-01-01", refresh=False)
+        meta_dict = {
+            "code": lp_meta.tencent_code,
+            "symbol": lp_meta.lp_symbol,
+            "name": lp_meta.name,
+            "market": "HK",
+            "currency": "HKD",
+            "asset_type": lp_meta.asset_type,
+            "category": lp_meta.category,
+            "lot_size": lp_meta.lot_size,
+            "t_plus_one": False,
+            "price_limit_pct": None,
+        }
+        is_hk_stock_fric = lp_meta.asset_type == "STOCK"
+        cat_name = lp_meta.category
+    else:
+        df = _provider.load_daily_history(spec, start_date="2023-01-01", refresh=False)
+        meta_dict = spec.to_dict()
+        is_hk_stock_fric = (spec.market == "HK" and spec.asset_type == "STOCK")
+        cat_name = spec.category
+
     if df.empty:
-        raise HTTPException(status_code=404, detail=f"No price data for {canon}")
+        raise HTTPException(status_code=404, detail=f"No price data for {symbol}")
 
     close_s = df["close"]
     high_s = df["high"]
     low_s = df["low"]
+    vol_s = df["volume"]
     rets = close_s.pct_change()
     vol20_s = (rets.rolling(20).std() * math.sqrt(250.0)).clip(lower=0.09)
     vol60_s = (rets.rolling(60).std() * math.sqrt(250.0)).clip(lower=0.09)
+    mom5_s = close_s.pct_change(5)
     mom10_s = close_s.pct_change(10)
     mom20_s = close_s.pct_change(20)
     mom60_s = close_s.pct_change(60)
@@ -284,6 +306,7 @@ def api_kline(symbol: str, bars: int = Query(120, ge=40, le=360)):
     ma50 = close_s.rolling(50).mean()
     abs_path20 = close_s.diff().abs().rolling(20).sum()
     eff20_s = ((close_s - close_s.shift(20)).abs() / abs_path20.replace(0.0, float("nan"))).fillna(0.3)
+    cmf20_s = calc_cmf(df[["high"]], df[["low"]], df[["close"]], df[["volume"]], 20).iloc[:, 0]
 
     prev_c = close_s.shift(1)
     tr = pd.concat([high_s - low_s, (high_s - prev_c).abs(), (low_s - prev_c).abs()], axis=1).max(axis=1)
@@ -315,7 +338,7 @@ def api_kline(symbol: str, bars: int = Query(120, ge=40, le=360)):
     # Collect real strategy BUY/SELL trade execution markers within the visible window
     # (Skip cash-parking bond buffer 511010.SH micro-sweeps so candlestick pins highlight alpha entries/exits cleanly)
     marker_by_date: Dict[str, dict] = {}
-    if spec.category != "BOND":
+    if cat_name != "BOND" and symbol in ASSET_BY_SYMBOL:
         wf_orders = LocalPaperBroker(account_id="walkforward_90d").get_orders(limit=300, status="FILLED")
         if REPORT_FILE.exists():
             try:
@@ -341,16 +364,18 @@ def api_kline(symbol: str, bars: int = Query(120, ge=40, le=360)):
                     "source": "走步模拟盘成交",
                 }
 
-    # Exact Sub-Factor Attribution Breakdown at Latest Close
+    # Exact Sub-Factor Attribution Breakdown at Latest Close (v2 with CMF-20 & Blow-Off Guard)
     c_last = float(close_s.iloc[-1])
     m20_last = float(ma20.iloc[-1]) if pd.notna(ma20.iloc[-1]) else c_last
     m50_last = float(ma50.iloc[-1]) if pd.notna(ma50.iloc[-1]) else c_last
+    r5_last = float(mom5_s.iloc[-1]) if pd.notna(mom5_s.iloc[-1]) else 0.0
     r10_last = float(mom10_s.iloc[-1]) if pd.notna(mom10_s.iloc[-1]) else 0.0
     r20_last = float(mom20_s.iloc[-1]) if pd.notna(mom20_s.iloc[-1]) else 0.0
     r60_last = float(mom60_s.iloc[-1]) if pd.notna(mom60_s.iloc[-1]) else 0.0
     v20_last = float(vol20_s.iloc[-1]) if pd.notna(vol20_s.iloc[-1]) else 0.15
     v60_last = float(vol60_s.iloc[-1]) if pd.notna(vol60_s.iloc[-1]) else 0.15
     eff_last = float(eff20_s.iloc[-1]) if pd.notna(eff20_s.iloc[-1]) else 0.3
+    cmf_last = float(cmf20_s.iloc[-1]) if pd.notna(cmf20_s.iloc[-1]) else 0.0
     rsi_last = float(rsi14_s.iloc[-1]) if pd.notna(rsi14_s.iloc[-1]) else 50.0
     stop_last = float(chand.iloc[-1]) if pd.notna(chand.iloc[-1]) else c_last * 0.92
 
@@ -358,22 +383,27 @@ def api_kline(symbol: str, bars: int = Query(120, ge=40, le=360)):
     c_mom60 = round(0.35 * (r60_last / max(v60_last, 0.09)), 3)
     c_mom10 = round(0.20 * (r10_last / max(v20_last, 0.09)), 3)
     c_eff = round(0.25 * eff_last, 3)
-    c_fric = -0.10 if (spec.market == "HK" and spec.asset_type == "STOCK") else 0.0
-    total_score = round(c_mom20 + c_mom60 + c_mom10 + c_eff + c_fric, 3)
+    c_cmf_blow = round(
+        0.10 * cmf_last - 2.0 * max(0.0, r5_last - 0.11) - 1.5 * max(0.0, c_last / max(m20_last, 1e-6) - 1.13)
+        + (-0.10 if is_hk_stock_fric else 0.0),
+        3,
+    )
+    total_score = round(c_mom20 + c_mom60 + c_mom10 + c_eff + c_cmf_blow, 3)
 
-    gate_ma50 = bool(c_last >= m50_last)
+    gate_ma50 = bool(c_last >= m50_last and c_last >= stop_last)
     gate_ma20 = bool(c_last >= m20_last * 0.985)
     gate_drift = bool((0.6 * r20_last + 0.4 * r60_last) > 0.0)
-    gate_rsi = bool(rsi_last <= 82.0)
-    vol_target_w = min(0.30, 0.25 * min(1.20, 0.18 / max(v20_last, 0.10)))
+    gate_rsi = bool(rsi_last <= 78.0 and cmf_last >= -0.25)
+    vol_target_w = min(0.30, 0.25 * min(1.25, 0.18 / max(v20_last, 0.10)))
     stop_cushion_pct = ((c_last / stop_last) - 1.0) * 100.0 if stop_last > 0 else 0.0
 
     attribution = {
-        "composite_score": 0.0 if spec.category == "BOND" else total_score,
-        "is_bond_anchor": spec.category == "BOND",
-        "trend_qualified": bool(spec.category != "BOND" and gate_ma50 and gate_ma20 and gate_drift and gate_rsi and total_score > 0.10),
+        "composite_score": 0.0 if cat_name == "BOND" else total_score,
+        "is_bond_anchor": cat_name == "BOND",
+        "trend_qualified": bool(cat_name != "BOND" and gate_ma50 and gate_ma20 and gate_drift and gate_rsi and total_score > 0.10),
         "vol20_pct": round(v20_last * 100.0, 1),
         "rsi14": round(rsi_last, 1),
+        "cmf20": round(cmf_last, 2),
         "stop_price": round(stop_last, 4),
         "stop_cushion_pct": round(stop_cushion_pct, 2),
         "suggested_weight_pct": round(vol_target_w * 100.0, 1),
@@ -382,13 +412,13 @@ def api_kline(symbol: str, bars: int = Query(120, ge=40, le=360)):
             {"label": "60日中期趋势 (35%)", "value": c_mom60},
             {"label": "10日动量脉冲 (20%)", "value": c_mom10},
             {"label": "路径效率 ER", "value": c_eff},
-            {"label": "印花税摩擦修正", "value": c_fric},
+            {"label": "CMF量价与过热/税修正", "value": c_cmf_blow},
         ],
         "gates": [
-            {"label": "中期趋势 Close ≥ MA50", "passed": gate_ma50},
+            {"label": "趋势与吊灯 Close ≥ MA50/Stop", "passed": gate_ma50},
             {"label": "短期支撑 Close ≥ 0.985·MA20", "passed": gate_ma20},
             {"label": "复合动量漂移 > 0", "passed": gate_drift},
-            {"label": "防追高过滤 RSI14 ≤ 82", "passed": gate_rsi},
+            {"label": "防追高 RSI≤78 & CMF≥-0.25", "passed": gate_rsi},
         ],
     }
 
@@ -396,7 +426,7 @@ def api_kline(symbol: str, bars: int = Query(120, ge=40, le=360)):
         {
             "requested_symbol": symbol,
             "canonical_symbol": canon,
-            "meta": spec.to_dict(),
+            "meta": meta_dict,
             "candles": candles,
             "trade_markers": sorted(marker_by_date.values(), key=lambda x: x["date"]),
             "attribution": attribution,
@@ -410,29 +440,52 @@ def api_signals(account_id: str = Query("live_paper", pattern="^(longport_paper|
     fx = _provider.fetch_fx_hkdcny()
     quotes = _provider.fetch_live_quotes()
     live_prices = {s: q.price for s, q in quotes.items() if q.price > 0}
-    _o, high_df, low_df, close_df, _v, _t = _provider.load_universe_panels("2023-01-01")
+    _o, high_df, low_df, close_df, vol_df, _t = _provider.load_universe_panels("2023-01-01")
     for s in close_df.columns:
         if s not in live_prices:
             live_prices[s] = float(close_df.iloc[-1][s])
 
-    target_acc = "live_paper" if account_id == "longport_paper" else account_id
-    broker = LocalPaperBroker(account_id=target_acc)
-    positions = broker.get_positions(live_prices, fx)
-    summary = broker.get_account_summary(live_prices, fx)
-    cur_pos = {p.symbol: p.total_qty for p in positions}
-    sellable = {p.symbol: p.total_qty for p in positions}
-
-    strat = AHStructuralAlphaStrategy(StrategyConfig())
-    plan = strat.build_live_rebalance_plan(
-        high_df,
-        low_df,
-        close_df,
-        live_prices=live_prices,
-        current_positions=cur_pos,
-        available_sellable_qty=sellable,
-        portfolio_equity_cny=summary.total_equity_cny,
-        fx_hkdcny=fx,
-    )
+    strat = AHStructuralAlphaStrategy(build_strategy_config(load_app_config()))
+    lp = LongPortPaperBroker()
+    if account_id == "longport_paper" and lp.is_configured():
+        summary = lp.get_account_summary(live_prices, fx)
+        lp_pos = lp.get_positions(live_prices, fx, sleeve_equity_cny=summary.total_equity_cny)
+        cur_pos = {
+            LP_TO_CANONICAL_SYMBOL[p.symbol]: p.total_qty
+            for p in lp_pos
+            if p.symbol != LP_CASH_ANCHOR_SYMBOL and p.symbol in LP_TO_CANONICAL_SYMBOL
+        }
+        plan = strat.build_live_rebalance_plan(
+            high_df,
+            low_df,
+            close_df,
+            live_prices=live_prices,
+            current_positions=cur_pos,
+            available_sellable_qty=dict(cur_pos),
+            portfolio_equity_cny=summary.total_equity_cny,
+            fx_hkdcny=fx,
+            ignore_cn_lot_cap=True,
+            vol_df=vol_df,
+            extra_friction_by_symbol=LP_EXTRA_STAMP_FRICTION,
+        )
+    else:
+        target_acc = "live_paper" if account_id == "longport_paper" else account_id
+        broker = LocalPaperBroker(account_id=target_acc)
+        positions = broker.get_positions(live_prices, fx)
+        summary = broker.get_account_summary(live_prices, fx)
+        cur_pos = {p.symbol: p.total_qty for p in positions}
+        sellable = {p.symbol: p.total_qty for p in positions}
+        plan = strat.build_live_rebalance_plan(
+            high_df,
+            low_df,
+            close_df,
+            live_prices=live_prices,
+            current_positions=cur_pos,
+            available_sellable_qty=sellable,
+            portfolio_equity_cny=summary.total_equity_cny,
+            fx_hkdcny=fx,
+            vol_df=vol_df,
+        )
     return JSONResponse(plan.to_dict())
 
 

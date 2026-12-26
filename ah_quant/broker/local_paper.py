@@ -156,6 +156,22 @@ class LocalPaperBroker(BasePaperBroker):
                 (self.account_id, new_trade_date),
             )
 
+    def ratchet_stop_prices(self, latest_stops: Dict[str, float]) -> None:
+        """Ratchet trailing Chandelier stop prices upward (`MAX(stop_price, new_stop)`) across open positions."""
+        if not latest_stops:
+            return
+        with self._connect() as conn:
+            for sym, new_stop in latest_stops.items():
+                if new_stop and new_stop > 0:
+                    conn.execute(
+                        """
+                        UPDATE positions
+                        SET stop_price = MAX(stop_price, ?)
+                        WHERE account_id = ? AND symbol = ?
+                        """,
+                        (round(float(new_stop), 4), self.account_id, sym),
+                    )
+
     def clear_pending_orders(self) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -177,6 +193,7 @@ class LocalPaperBroker(BasePaperBroker):
         queue_if_closed: bool = False,
         is_market_open: bool = True,
         timestamp_override: Optional[str] = None,
+        allow_cash_scale_down: bool = False,
     ) -> OrderRecord:
         spec = ASSET_BY_SYMBOL[symbol]
         side_u = side.upper()
@@ -211,11 +228,12 @@ class LocalPaperBroker(BasePaperBroker):
                 stop_price,
             )
 
-        # A-share Price Limit-Up / Limit-Down execution check
+        # A-share Price Limit-Up / Limit-Down execution check (exact exchange 2-dec Stock / 3-dec ETF rounding)
         if spec.price_limit_pct is not None and prev_close and prev_close > 0:
-            lim_up = prev_close * (1.0 + spec.price_limit_pct - 0.0005)
-            lim_dn = prev_close * (1.0 - spec.price_limit_pct + 0.0005)
-            if side_u == "BUY" and market_price >= lim_up:
+            dec = 3 if spec.asset_type == "ETF" else 2
+            lim_up = round(prev_close * (1.0 + spec.price_limit_pct) + 1e-9, dec)
+            lim_dn = round(prev_close * (1.0 - spec.price_limit_pct) + 1e-9, dec)
+            if side_u == "BUY" and market_price >= lim_up - 1e-6:
                 return self._record_order(
                     OrderRecord(
                         oid, self.account_id, trade_date, now_s, symbol, spec.name, spec.market, spec.currency,
@@ -224,7 +242,7 @@ class LocalPaperBroker(BasePaperBroker):
                     ),
                     stop_price,
                 )
-            if side_u == "SELL" and market_price <= lim_dn:
+            if side_u == "SELL" and market_price <= lim_dn + 1e-6:
                 return self._record_order(
                     OrderRecord(
                         oid, self.account_id, trade_date, now_s, symbol, spec.name, spec.market, spec.currency,
@@ -250,6 +268,21 @@ class LocalPaperBroker(BasePaperBroker):
 
             if side_u == "BUY":
                 gross_cost_cny = round((fee.effective_price * qty + fee.total_fee) * fx, 2)
+                if gross_cost_cny > cash_cny + 1e-6 and allow_cash_scale_down:
+                    # Sequential cash cap: scale down by integer board lots on mild opening gaps instead of 0-share rejection
+                    max_lots = int((cash_cny / max(fx, 1e-6)) // max(fee.effective_price * spec.lot_size * 1.002, 1e-6))
+                    while max_lots > 0:
+                        cand_qty = max_lots * spec.lot_size
+                        cand_fee = compute_execution_fees(spec, "BUY", market_price, cand_qty)
+                        cand_cost = round((cand_fee.effective_price * cand_qty + cand_fee.total_fee) * fx, 2)
+                        if cand_cost <= cash_cny + 1e-6:
+                            qty = cand_qty
+                            fee = cand_fee
+                            fee_cny = round(fee.total_fee * fx, 2)
+                            gross_cost_cny = cand_cost
+                            break
+                        max_lots -= 1
+
                 if gross_cost_cny > cash_cny + 1e-6:
                     return self._record_order(
                         OrderRecord(
@@ -338,22 +371,31 @@ class LocalPaperBroker(BasePaperBroker):
 
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM orders WHERE account_id = ? AND status = 'PENDING_OPEN' ORDER BY CASE side WHEN 'SELL' THEN 0 ELSE 1 END, created_at ASC",
-                (self.account_id,),
+                """
+                SELECT * FROM orders
+                WHERE account_id = ? AND status = 'PENDING_OPEN' AND trade_date <= ?
+                ORDER BY CASE side WHEN 'SELL' THEN 0 ELSE 1 END, created_at ASC
+                """,
+                (self.account_id, trade_date),
             ).fetchall()
 
         executed: List[OrderRecord] = []
+        has_unfilled_sell = False
         for row in rows:
             mkt = row["market"]
             if mkt not in open_markets:
+                if row["side"] == "SELL":
+                    has_unfilled_sell = True
                 continue
             sym = row["symbol"]
             spec = ASSET_BY_SYMBOL[sym]
             ref_px = float(row["ref_price"])
             px = live_prices.get(sym, ref_px)
             q_obj = live_quotes.get(sym) if live_quotes else None
-            bid1 = float(getattr(q_obj, "bid1", 0.0) or px)
-            ask1 = float(getattr(q_obj, "ask1", 0.0) or px)
+            raw_b = float(getattr(q_obj, "bid1", 0.0)) if q_obj is not None else px
+            raw_a = float(getattr(q_obj, "ask1", 0.0)) if q_obj is not None else px
+            bid1 = raw_b if raw_b > 0 else px
+            ask1 = raw_a if raw_a > 0 else px
             mlo = compute_marketable_limit_price(
                 side=row["side"],
                 market=spec.market,
@@ -364,13 +406,28 @@ class LocalPaperBroker(BasePaperBroker):
                 ref_price=ref_px,
                 is_market_open=True,
             )
-            # If opening gap exceeds marketable limit slippage bound, keep touch execution realistic or clamp check
             exec_touch_px = ask1 if row["side"] == "BUY" else bid1
             if (row["side"] == "BUY" and exec_touch_px > mlo.limit_price + 1e-6) or (
                 row["side"] == "SELL" and exec_touch_px < mlo.limit_price - 1e-6
             ):
-                # Gap exceeded 1.2% marketable limit protection: leave PENDING_OPEN for 60s re-quote!
+                if row["side"] == "SELL":
+                    has_unfilled_sell = True
+                # Update ref_price slightly toward market touch for next 30s cycle re-quote (local chase)
+                stepped_ref = round(0.5 * ref_px + 0.5 * exec_touch_px, 4)
+                with self._connect() as conn:
+                    conn.execute("UPDATE orders SET ref_price = ? WHERE order_id = ?", (stepped_ref, row["order_id"]))
                 continue
+
+            if row["side"] == "BUY" and has_unfilled_sell:
+                with self._connect() as conn:
+                    cash_now = float(
+                        conn.execute("SELECT cash_cny FROM accounts WHERE account_id = ?", (self.account_id,)).fetchone()["cash_cny"]
+                    )
+                fx_now = fx_hkdcny if spec.currency == "HKD" else 1.0
+                if exec_touch_px * int(row["qty"]) * fx_now * 1.003 > cash_now:
+                    # Defer BUY until pending SELL executes and releases cash!
+                    continue
+
             with self._connect() as conn:
                 conn.execute("DELETE FROM orders WHERE order_id = ?", (row["order_id"],))
             filled = self.place_order(
@@ -385,6 +442,7 @@ class LocalPaperBroker(BasePaperBroker):
                 reason=row["reason"],
                 queue_if_closed=False,
                 is_market_open=True,
+                allow_cash_scale_down=(row["side"] == "BUY"),
             )
             executed.append(filled)
         return executed

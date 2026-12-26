@@ -1,28 +1,30 @@
 """
-Official LongPort OpenAPI (`longport >= 5.0`) Paper Trading Gateway Adapter.
+Official LongPort OpenAPI (`longport >= 5.0`) Paper Trading Gateway Adapter (v2).
 
 Connects directly to LongPort's cloud-hosted Paper Account (`lb_papertrading`):
 - Enforces an ironclad safety guard verifying `paper` account channel before any trade.
-- Maps HK signals 1:1 (`00700.HK -> 700.HK`) and maps A-share signals to their exact
-  HKEx-listed A-share ETF / H-share dual-listed counterparts (`CN_TO_HK_PROXY`) since
-  LongPort's `lb_papertrading` matching engine executes on HKEx (`code=603305` on China Connect).
+- Maps HK signals 1:1 (`00700.HK -> 700.HK`) and maps the 14 A-share signals via a
+  **14-to-14 Collision-Free, High-Liquidity HKEx Proxy Table (`CN_TO_HK_PROXY` V2)** verified
+  against LongPort `static_info` board lots (zero symbol collisions, zero split discontinuities).
 - Executes via HKEx Part A / Part B tick-quantized Marketable Limit Orders (`ask1` / `bid1`
-  with slippage guard) + 60-second unfilled order chase (`replace_order` / cancel-and-replace).
-- Tracks exact double-entry sleeve equity (realized + unrealized PnL + fees) in
-  `data/runtime/longport_sleeve_state.json`.
+  with slippage guard) + 60-second unfilled order chase (`replace_order` / verified-cancel-replace).
+- Merges `today_orders()` with recent `history_orders()` so cross-midnight / weekend `NotReported`
+  orders remain 100% visible, preserving UTC+8 timezone offsets accurately.
+- Maintains exact FX-consistent double-entry sleeve equity (`Assets == Equity`) including
+  `frozen_transaction_fees` in `data/runtime/longport_sleeve_state.json`.
 """
 from __future__ import annotations
 
 import datetime as dt
 import json
 import os
+import time
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import Dict, List, Optional
 
 import pandas as pd
-import requests
 from dotenv import load_dotenv
 
 from ah_quant.broker.base import AccountSummary, BasePaperBroker, OrderRecord, PositionRecord
@@ -38,6 +40,7 @@ from ah_quant.universe import ASSET_BY_SYMBOL, UNIVERSE
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_SLEEVE_STATE_PATH = PROJECT_ROOT / "data" / "runtime" / "longport_sleeve_state.json"
+HK_TZ = dt.timezone(dt.timedelta(hours=8))
 
 
 @dataclass(frozen=True)
@@ -46,29 +49,39 @@ class HKProxySpec:
     tencent_code: str    # Tencent quote code, e.g. "hk03968"
     name: str
     lot_size: int
-    asset_type: str = "ETF"  # "ETF" (HKEx Part B spread table) or "STOCK" (HKEx Part A spread table)
+    asset_type: str = "ETF"   # "ETF" (HKEx Part B spread table) or "STOCK" (HKEx Part A spread table)
+    category: str = "BROAD"
 
 
-# Institutional HKEx Cross-Market Execution Proxy Map for LongPort Paper Account (`lb_papertrading`)
+# V2 14-to-14 Collision-Free Institutional HKEx Execution Proxy Map (`lb_papertrading`)
+# Every lot_size & asset_type verified directly via LongPort QuoteContext.static_info()
 CN_TO_HK_PROXY: Dict[str, HKProxySpec] = {
-    "510300.SH": HKProxySpec("3188.HK", "hk03188", "华夏沪深三百", 200, "ETF"),
-    "510500.SH": HKProxySpec("3188.HK", "hk03188", "华夏沪深三百", 200, "ETF"),
-    "159915.SZ": HKProxySpec("3147.HK", "hk03147", "南方创业板", 200, "ETF"),
-    "588000.SH": HKProxySpec("2832.HK", "hk02832", "博时科创50", 100, "ETF"),
-    "512480.SH": HKProxySpec("3191.HK", "hk03191", "GX中国半导", 25, "ETF"),
-    "512880.SH": HKProxySpec("6030.HK", "hk06030", "中信证券", 500, "STOCK"),
-    "512890.SH": HKProxySpec("3110.HK", "hk03110", "GX恒生股息", 50, "ETF"),
-    "518880.SH": HKProxySpec("3081.HK", "hk03081", "价值黄金", 100, "ETF"),
-    "511010.SH": HKProxySpec("3053.HK", "hk03053", "A南方港元货币", 1, "ETF"),
-    "600519.SH": HKProxySpec("2822.HK", "hk02822", "南方A50(茅台核心权重)", 200, "ETF"),
-    "300750.SZ": HKProxySpec("1211.HK", "hk01211", "比亚迪股份", 100, "STOCK"),
-    "600036.SH": HKProxySpec("3968.HK", "hk03968", "招商银行H股", 500, "STOCK"),
-    "601899.SH": HKProxySpec("2899.HK", "hk02899", "紫金矿业H股", 500, "STOCK"),
-    "600900.SH": HKProxySpec("3110.HK", "hk03110", "GX恒生股息(红利公用代理)", 50, "ETF"),
+    "510300.SH": HKProxySpec("3188.HK", "hk03188", "华夏沪深三百", 200, "ETF", "BROAD"),
+    "510500.SH": HKProxySpec("3173.HK", "hk03173", "PP中新经济ETF", 250, "ETF", "BROAD"),
+    "159915.SZ": HKProxySpec("3147.HK", "hk03147", "南方创业板", 200, "ETF", "TECH"),
+    "588000.SH": HKProxySpec("2828.HK", "hk02828", "恒生中国企业ETF", 200, "ETF", "TECH"),
+    "512480.SH": HKProxySpec("3191.HK", "hk03191", "GX中国半导", 25, "ETF", "TECH"),
+    "512880.SH": HKProxySpec("6030.HK", "hk06030", "中信证券H股", 500, "STOCK", "BROKER"),
+    "512890.SH": HKProxySpec("3070.HK", "hk03070", "平安香港高息", 100, "ETF", "DIVIDEND"),
+    "518880.SH": HKProxySpec("2840.HK", "hk02840", "SPDR金ETF", 1, "ETF", "GOLD"),
+    "511010.SH": HKProxySpec("3053.HK", "hk03053", "A南方港元货币", 1, "ETF", "BOND"),
+    "600519.SH": HKProxySpec("2823.HK", "hk02823", "安硕A50", 100, "ETF", "BLUECHIP"),
+    "300750.SZ": HKProxySpec("2845.HK", "hk02845", "GX中国电车电池", 50, "ETF", "TECH"),
+    "600036.SH": HKProxySpec("3968.HK", "hk03968", "招商银行H股", 500, "STOCK", "DIVIDEND"),
+    "601899.SH": HKProxySpec("2899.HK", "hk02899", "紫金矿业H股", 500, "STOCK", "GOLD"),
+    "600900.SH": HKProxySpec("3110.HK", "hk03110", "GX恒生高股息", 50, "ETF", "DIVIDEND"),
+}
+
+# Legacy V1 tickers retained in metadata registry so historical orders & pre-open migrations resolve cleanly
+_LEGACY_HK_SPECS: Dict[str, HKProxySpec] = {
+    "2822.HK": HKProxySpec("2822.HK", "hk02822", "南方A50", 200, "ETF", "BLUECHIP"),
+    "3081.HK": HKProxySpec("3081.HK", "hk03081", "价值黄金", 100, "ETF", "GOLD"),
+    "1211.HK": HKProxySpec("1211.HK", "hk01211", "比亚迪股份", 100, "STOCK", "TECH"),
+    "2832.HK": HKProxySpec("2832.HK", "hk02832", "博时科创50", 100, "ETF", "TECH"),
 }
 
 # Master metadata lookup by LongPort HKEx ticker (e.g. "3968.HK" -> HKProxySpec)
-LP_SYMBOL_META: Dict[str, HKProxySpec] = {v.lp_symbol: v for v in CN_TO_HK_PROXY.values()}
+LP_SYMBOL_META: Dict[str, HKProxySpec] = {**_LEGACY_HK_SPECS, **{v.lp_symbol: v for v in CN_TO_HK_PROXY.values()}}
 for _spec in UNIVERSE:
     if _spec.market == "HK":
         _c, _ = _spec.symbol.split(".")
@@ -79,7 +92,26 @@ for _spec in UNIVERSE:
             name=_spec.name,
             lot_size=_spec.lot_size,
             asset_type=_spec.asset_type,
+            category=_spec.category,
         )
+
+# Exact 1-to-1 reverse lookup from LongPort ticker back to canonical strategy universe symbol
+LP_TO_CANONICAL_SYMBOL: Dict[str, str] = {v.lp_symbol: k for k, v in CN_TO_HK_PROXY.items()}
+for _spec in UNIVERSE:
+    if _spec.market == "HK":
+        _c, _ = _spec.symbol.split(".")
+        LP_TO_CANONICAL_SYMBOL[f"{int(_c)}.HK"] = _spec.symbol
+LP_TO_CANONICAL_SYMBOL.setdefault("2822.HK", "600519.SH")
+LP_TO_CANONICAL_SYMBOL.setdefault("3081.HK", "518880.SH")
+LP_TO_CANONICAL_SYMBOL.setdefault("1211.HK", "300750.SZ")
+LP_TO_CANONICAL_SYMBOL.setdefault("2832.HK", "588000.SH")
+
+# Extra HK stamp-duty friction penalty for CN ETFs/stocks mapped onto HKEx taxable equities (`STOCK`)
+LP_EXTRA_STAMP_FRICTION: Dict[str, float] = {
+    cn_sym: -0.10
+    for cn_sym, p in CN_TO_HK_PROXY.items()
+    if p.asset_type == "STOCK"
+}
 
 LP_SYMBOL_CN_NAMES: Dict[str, str] = {k: v.name.split("(")[0] for k, v in LP_SYMBOL_META.items()}
 LP_CASH_ANCHOR_SYMBOL = "3053.HK"
@@ -89,13 +121,44 @@ ACTIVE_LP_ORDER_STATUSES = {
     "ReplacedNotReported",
     "ProtectedNotReported",
     "VarietiesNotReported",
+    "DelayedNotReported",
     "WaitToNew",
     "New",
     "WaitToReplace",
     "PendingReplace",
     "Replaced",
     "PartialFilled",
+    "WaitToCancel",
+    "PendingCancel",
 }
+
+PREOPEN_UNREPORTED_STATUSES = {
+    "NotReported",
+    "ReplacedNotReported",
+    "ProtectedNotReported",
+    "VarietiesNotReported",
+    "DelayedNotReported",
+}
+
+
+def format_lp_timestamp(ts_obj: object) -> str:
+    """Convert LongPort SDK timestamp (`datetime` in UTC or local tz) into explicit `+08:00` ISO string."""
+    if ts_obj is None:
+        return dt.datetime.now(HK_TZ).isoformat(timespec="seconds")
+    if isinstance(ts_obj, dt.datetime):
+        if ts_obj.tzinfo is not None:
+            return ts_obj.astimezone(HK_TZ).isoformat(timespec="seconds")
+        return ts_obj.replace(tzinfo=HK_TZ).isoformat(timespec="seconds")
+    raw = str(ts_obj).strip()
+    if not raw:
+        return dt.datetime.now(HK_TZ).isoformat(timespec="seconds")
+    try:
+        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is not None:
+            return parsed.astimezone(HK_TZ).isoformat(timespec="seconds")
+        return parsed.replace(tzinfo=HK_TZ).isoformat(timespec="seconds")
+    except Exception:
+        return raw[:19]
 
 
 def resolve_lp_instrument(strategy_symbol: str) -> HKProxySpec:
@@ -119,13 +182,14 @@ def resolve_lp_instrument(strategy_symbol: str) -> HKProxySpec:
         name=spec.name if spec else lp_sym,
         lot_size=spec.lot_size if spec else 100,
         asset_type=spec.asset_type if spec else "STOCK",
+        category=spec.category if spec else "EQUITY",
     )
 
 
 def compute_hk_proxy_chandelier_stops(provider: Optional[MarketDataProvider] = None, atr_mult: float = 3.0) -> Dict[str, float]:
     """
     Compute native HKD Chandelier ATR-14 trailing stop prices directly on each HKEx ticker's
-    own HKD daily OHLC history (avoiding any CNY-vs-HKD currency mismatch on proxy ETFs).
+    own split-healed HKD daily OHLC history.
     """
     prov = provider or MarketDataProvider()
     stops: Dict[str, float] = {}
@@ -215,6 +279,52 @@ class LongPortPaperBroker(BasePaperBroker):
             LongPortPaperBroker._shared_token = tk
         return LongPortPaperBroker._shared_ctx
 
+    def _fetch_merged_raw_orders(self, ctx) -> list:
+        """
+        Merge `ctx.today_orders()` with active orders from the last 7 days of `ctx.history_orders()`
+        so pre-open `NotReported` orders submitted on Friday/Saturday never disappear across midnight!
+        """
+        by_id: Dict[str, object] = {}
+        for o in ctx.today_orders():
+            by_id[str(o.order_id)] = o
+        try:
+            now_utc = dt.datetime.now(dt.timezone.utc)
+            hist = ctx.history_orders(
+                start_at=now_utc - dt.timedelta(days=7),
+                end_at=now_utc + dt.timedelta(minutes=5),
+            )
+            for ho in hist:
+                oid = str(ho.order_id)
+                if oid not in by_id:
+                    st = str(ho.status).split(".")[-1]
+                    if st in ACTIVE_LP_ORDER_STATUSES:
+                        by_id[oid] = ho
+        except Exception:
+            pass
+        return list(by_id.values())
+
+    def _read_hkd_cash_pool(self, ctx) -> tuple[float, float, float]:
+        """Return `(hkd_available, hkd_frozen, hkd_frozen_fees)` across the LongPort paper account."""
+        hkd_avail = self.budget_hkd
+        hkd_frozen = 0.0
+        hkd_frozen_fees = 0.0
+        balances = ctx.account_balance()
+        if balances:
+            b0 = balances[0]
+            raw_fees = getattr(b0, "frozen_transaction_fees", None)
+            if isinstance(raw_fees, (list, tuple)):
+                for f_item in raw_fees:
+                    if str(getattr(f_item, "currency", "")).upper() == "HKD":
+                        hkd_frozen_fees += float(getattr(f_item, "frozen_transaction_fee", 0.0) or 0.0)
+            elif raw_fees is not None:
+                hkd_frozen_fees = float(raw_fees)
+            for ci in b0.cash_infos:
+                if str(ci.currency).upper() == "HKD":
+                    hkd_avail = float(ci.available_cash)
+                    hkd_frozen = float(ci.frozen_cash)
+                    break
+        return hkd_avail, hkd_frozen, hkd_frozen_fees
+
     def check_gateway_health(self) -> dict:
         pkg_installed = False
         try:
@@ -229,21 +339,18 @@ class LongPortPaperBroker(BasePaperBroker):
         hkd_cash = 0.0
         err_msg = ""
         hkd_frozen = 0.0
+        hkd_fees = 0.0
         if pkg_installed and has_keys:
             try:
                 ctx = self._trade_ctx()
                 pos_resp = ctx.stock_positions()
                 channel = ",".join(str(c.account_channel) for c in pos_resp.channels) or "lb_papertrading"
-                for b in ctx.account_balance():
-                    for ci in b.cash_infos:
-                        if str(ci.currency).upper() == "HKD":
-                            hkd_cash = float(ci.available_cash)
-                            hkd_frozen = float(ci.frozen_cash)
+                hkd_cash, hkd_frozen, hkd_fees = self._read_hkd_cash_pool(ctx)
                 connected = True
             except Exception as exc:
                 err_msg = str(exc)
 
-        hkd_equity = max(0.0, hkd_cash + hkd_frozen)
+        hkd_equity = max(0.0, hkd_cash + hkd_frozen + hkd_fees)
         return {
             "broker": "长桥证券官方模拟盘 (LongPort OpenAPI · lb_papertrading)",
             "longport_sdk_installed": pkg_installed,
@@ -256,7 +363,7 @@ class LongPortPaperBroker(BasePaperBroker):
             "ready": bool(pkg_installed and has_keys and connected),
             "setup_guide": [
                 f"通道状态: {'已直连官方模拟账户 (' + channel + ') · 策略配置本金 ¥' + f'{self.budget_cny:,.0f}' if connected else '待配置 Access Token'}",
-                "执行算法: 港交所 Part A/B 最小报价单位量化 · 对手买一/卖一可成交限价单 + 60秒未成交自动改单追单",
+                "执行架构: V2 14对14零碰撞港股ETF/H股映射 · 港交所 Part A/B 报价量化 · 对手价限价单 + 60秒追单",
                 "实盘隔离锁: 强制校验 account_channel 含 'paper' 模拟标识方可提交委托，严防误触实盘资金",
             ],
         }
@@ -265,7 +372,6 @@ class LongPortPaperBroker(BasePaperBroker):
         return self._provider.fetch_hk_l1_quotes(lp_symbols)
 
     def fetch_hk_prices(self, lp_symbols: List[str]) -> Dict[str, float]:
-        """Fast batch HKD price lookup via Tencent quote endpoint."""
         quotes = self.fetch_hk_quotes(lp_symbols)
         return {sym: q.price for sym, q in quotes.items() if q.price > 0}
 
@@ -298,14 +404,16 @@ class LongPortPaperBroker(BasePaperBroker):
         trade_date: Optional[str] = None,
     ) -> dict:
         """
-        Double-entry sleeve accounting for LongPort's shared HK$1,000,000 paper cash pool:
-        Anchors `inception_account_total_hkd` before fills occur so all subsequent realized PnL,
-        unrealized PnL, partial fills, and LongPort brokerage/stamp-duty fees are captured
-        accurately without FX drift on uninvested non-sleeve cash.
+        FX-consistent double-entry sleeve accounting for LongPort's shared HK$1,000,000 paper pool:
+        - Pre-inception (0 fills & 0 positions): sleeve equity = `init_cny` (`¥200,000`).
+        - Active trading: `sleeve_equity_hkd = inception_sleeve_hkd + (account_total_hkd - inception_account_total_hkd)`,
+          and `tot_eq_cny = sleeve_equity_hkd * fx_hkdcny`, strictly preserving `Cash + Positions + Pending == Equity`
+          across realized PnL, unrealized PnL, brokerage fees, and HKD/CNY FX fluctuations!
         """
         d_str = trade_date or dt.date.today().isoformat()
         state = self._load_sleeve_state()
         init_cny = round(self.budget_cny, 2)
+        safe_fx = max(float(fx_hkdcny), 0.5)
 
         need_reanchor = (
             not state
@@ -315,24 +423,29 @@ class LongPortPaperBroker(BasePaperBroker):
         if need_reanchor:
             state = {
                 "budget_cny": init_cny,
+                "inception_fx_hkdcny": round(safe_fx, 6),
+                "inception_sleeve_hkd": round(init_cny / safe_fx, 2),
                 "inception_account_total_hkd": round(float(account_total_hkd), 2),
                 "active_trading_started": bool(has_any_fills_or_positions),
-                "created_at": dt.datetime.now().isoformat(timespec="seconds"),
+                "created_at": dt.datetime.now(HK_TZ).isoformat(timespec="seconds"),
                 "nav_history": {},
             }
 
         if has_any_fills_or_positions:
             state["active_trading_started"] = True
 
-        inception_hkd = float(state.get("inception_account_total_hkd", account_total_hkd))
+        inception_acct_hkd = float(state.get("inception_account_total_hkd", account_total_hkd))
+        inception_sleeve_hkd = float(state.get("inception_sleeve_hkd", round(init_cny / safe_fx, 2)))
         if state.get("active_trading_started", False):
-            sleeve_pnl_hkd = float(account_total_hkd) - inception_hkd
+            sleeve_pnl_hkd = float(account_total_hkd) - inception_acct_hkd
+            sleeve_equity_hkd = max(0.0, inception_sleeve_hkd + sleeve_pnl_hkd)
+            tot_eq_cny = round(sleeve_equity_hkd * safe_fx, 2)
         else:
-            sleeve_pnl_hkd = 0.0
+            sleeve_equity_hkd = round(init_cny / safe_fx, 2)
+            tot_eq_cny = init_cny
 
-        tot_eq_cny = round(init_cny + sleeve_pnl_hkd * fx_hkdcny, 2)
-        pos_val_cny = round(positions_mv_hkd * fx_hkdcny, 2)
-        pending_buy_cny = round(pending_buy_hkd * fx_hkdcny, 2)
+        pos_val_cny = round(positions_mv_hkd * safe_fx, 2)
+        pending_buy_cny = round(pending_buy_hkd * safe_fx, 2)
         free_cash_cny = round(max(0.0, tot_eq_cny - pos_val_cny - pending_buy_cny), 2)
         tot_ret_pct = round((tot_eq_cny / init_cny - 1.0) * 100.0, 2) if init_cny > 0 else 0.0
 
@@ -364,6 +477,7 @@ class LongPortPaperBroker(BasePaperBroker):
         self._save_sleeve_state(state)
         return {
             "initial_capital_cny": init_cny,
+            "sleeve_equity_hkd": round(sleeve_equity_hkd, 2),
             "cash_cny": free_cash_cny,
             "positions_value_cny": pos_val_cny,
             "total_equity_cny": tot_eq_cny,
@@ -381,14 +495,20 @@ class LongPortPaperBroker(BasePaperBroker):
         nav_map = state.get("nav_history", {})
         return [nav_map[k] for k in sorted(nav_map.keys())]
 
-    def get_positions(self, live_prices: Dict[str, float], fx_hkdcny: float) -> List[PositionRecord]:
+    def get_positions(
+        self,
+        live_prices: Dict[str, float],
+        fx_hkdcny: float,
+        sleeve_equity_cny: Optional[float] = None,
+    ) -> List[PositionRecord]:
         ctx = self._trade_ctx()
         resp = ctx.stock_positions()
         raw_items = []
         for ch in resp.channels:
             for p in ch.positions:
+                sym_s = str(p.symbol)
                 qty = int(float(p.quantity))
-                if qty > 0:
+                if qty > 0 and sym_s in LP_SYMBOL_META:
                     raw_items.append(p)
 
         hk_prices = self.fetch_hk_prices([str(p.symbol) for p in raw_items])
@@ -409,7 +529,7 @@ class LongPortPaperBroker(BasePaperBroker):
             cn_name = LP_SYMBOL_CN_NAMES.get(sym) or str(p.symbol_name)
             staged.append((sym, cn_name, qty, avail, avg_c, px, mv_cny, pnl_cny, pnl_pct))
 
-        base_cny = max(self.budget_cny, tot_mv_cny)
+        base_cny = float(sleeve_equity_cny) if (sleeve_equity_cny and sleeve_equity_cny > 0) else max(self.budget_cny, tot_mv_cny)
         for sym, s_name, qty, avail, avg_c, px, mv_cny, pnl_cny, pnl_pct in staged:
             out.append(
                 PositionRecord(
@@ -436,18 +556,24 @@ class LongPortPaperBroker(BasePaperBroker):
 
     def get_orders(self, fx_hkdcny: float = 0.852) -> List[dict]:
         ctx = self._trade_ctx()
-        today_list = ctx.today_orders()
+        merged_list = self._fetch_merged_raw_orders(ctx)
         out: List[dict] = []
-        for o in today_list:
+        for o in merged_list:
+            lp_sym_str = str(o.symbol)
+            if lp_sym_str not in LP_SYMBOL_META:
+                continue
             status_raw = str(o.status).split(".")[-1]
             ui_status = "PENDING_OPEN" if status_raw in ACTIVE_LP_ORDER_STATUSES else status_raw.upper()
             side_s = "BUY" if "Buy" in str(o.side) else "SELL"
             qty = int(float(o.quantity))
             exec_qty = int(float(getattr(o, "executed_quantity", 0) or 0))
+            rem_qty = max(0, qty - exec_qty)
+            ref_px = float(o.price or o.executed_price or 0.0)
             px = float(o.executed_price or o.price or 0.0)
-            notional_cny = round(qty * px * fx_hkdcny, 2)
-            sub_at = str(o.submitted_at)[:19] if getattr(o, "submitted_at", None) else dt.datetime.now().isoformat(timespec="seconds")
-            lp_sym_str = str(o.symbol)
+            eff_qty_for_cash = rem_qty if ui_status == "PENDING_OPEN" else (exec_qty if exec_qty > 0 else qty)
+            notional_cny = round(eff_qty_for_cash * px * fx_hkdcny, 2)
+            rem_notional_cny = round(rem_qty * ref_px * fx_hkdcny, 2) if ui_status == "PENDING_OPEN" else 0.0
+            sub_at = format_lp_timestamp(getattr(o, "submitted_at", None))
             cn_name = LP_SYMBOL_CN_NAMES.get(lp_sym_str) or str(getattr(o, "stock_name", lp_sym_str))
             raw_remark = str(getattr(o, "remark", "") or "").strip()
             out.append(
@@ -463,7 +589,8 @@ class LongPortPaperBroker(BasePaperBroker):
                     "side": side_s,
                     "qty": qty,
                     "executed_qty": exec_qty,
-                    "ref_price": float(o.price or px),
+                    "remaining_qty": rem_qty,
+                    "ref_price": ref_px,
                     "fill_price": px,
                     "commission": 0.0,
                     "stamp_duty": 0.0,
@@ -471,6 +598,7 @@ class LongPortPaperBroker(BasePaperBroker):
                     "total_fee_cny": 0.0,
                     "fx_rate": fx_hkdcny,
                     "net_cash_delta_cny": -notional_cny if side_s == "BUY" else notional_cny,
+                    "remaining_notional_cny": rem_notional_cny,
                     "status": ui_status,
                     "raw_status": status_raw,
                     "reason": f"官方单号 #{o.order_id} · {status_raw}" + (f" · {raw_remark}" if raw_remark else ""),
@@ -486,27 +614,19 @@ class LongPortPaperBroker(BasePaperBroker):
 
     def get_account_summary(self, live_prices: Dict[str, float], fx_hkdcny: float) -> AccountSummary:
         ctx = self._trade_ctx()
-        balances = ctx.account_balance()
-        hkd_avail = self.budget_hkd
-        hkd_frozen = 0.0
-        if balances:
-            for ci in balances[0].cash_infos:
-                if str(ci.currency).upper() == "HKD":
-                    hkd_avail = float(ci.available_cash)
-                    hkd_frozen = float(ci.frozen_cash)
-                    break
+        hkd_avail, hkd_frozen, hkd_frozen_fees = self._read_hkd_cash_pool(ctx)
 
         positions = self.get_positions(live_prices, fx_hkdcny)
         orders = self.get_orders(fx_hkdcny)
         pending_cnt = sum(1 for o in orders if o["status"] == "PENDING_OPEN")
         has_fills = any(o["status"] == "FILLED" or int(o.get("executed_qty", 0)) > 0 for o in orders)
         pending_buy_hkd = sum(
-            float(o["qty"] - int(o.get("executed_qty", 0))) * float(o["ref_price"])
+            float(o.get("remaining_qty", max(0, int(o["qty"]) - int(o.get("executed_qty", 0))))) * float(o["ref_price"])
             for o in orders
             if o["status"] == "PENDING_OPEN" and o["side"] == "BUY"
         )
         positions_mv_hkd = sum(p.total_qty * p.market_price for p in positions)
-        account_total_hkd = hkd_avail + hkd_frozen + positions_mv_hkd
+        account_total_hkd = hkd_avail + hkd_frozen + hkd_frozen_fees + positions_mv_hkd
 
         self.budget_hkd = round(self.budget_cny / max(fx_hkdcny, 0.5), 2)
         ledger = self.reconcile_sleeve_equity(
@@ -520,7 +640,7 @@ class LongPortPaperBroker(BasePaperBroker):
         return AccountSummary(
             account_id="longport_paper",
             broker_name="长桥证券官方模拟盘 (LongPort OpenAPI · lb_papertrading)",
-            as_of_time=dt.datetime.now().isoformat(timespec="seconds"),
+            as_of_time=dt.datetime.now(HK_TZ).isoformat(timespec="seconds"),
             initial_capital_cny=ledger["initial_capital_cny"],
             cash_cny=ledger["cash_cny"],
             positions_value_cny=ledger["positions_value_cny"],
@@ -602,7 +722,7 @@ class LongPortPaperBroker(BasePaperBroker):
             order_id=oid_s,
             account_id="longport_paper",
             trade_date=trade_date,
-            created_at=dt.datetime.now().isoformat(timespec="seconds"),
+            created_at=dt.datetime.now(HK_TZ).isoformat(timespec="seconds"),
             symbol=proxy.lp_symbol,
             name=proxy.name,
             market="HK",
@@ -621,6 +741,21 @@ class LongPortPaperBroker(BasePaperBroker):
             reason=reason,
         )
 
+    def _cancel_and_confirm_terminal(self, ctx, order_id: str, max_wait_seconds: float = 3.0) -> tuple[bool, int]:
+        """Cancel an open LongPort order and verify terminal cancellation state to prevent double-fill races."""
+        ctx.cancel_order(str(order_id))
+        deadline = time.time() + max_wait_seconds
+        terminal = {"Canceled", "PartialWithdrawal", "Filled", "Rejected", "Expired"}
+        while time.time() < deadline:
+            time.sleep(0.35)
+            for o in ctx.today_orders(order_id=str(order_id)):
+                st = str(o.status).split(".")[-1]
+                exec_q = int(float(getattr(o, "executed_quantity", 0) or 0))
+                tot_q = int(float(o.quantity))
+                if st in terminal:
+                    return (st in {"Canceled", "PartialWithdrawal"}), max(0, tot_q - exec_q)
+        return False, 0
+
     def chase_stale_orders(
         self,
         timeout_seconds: float = 60.0,
@@ -630,9 +765,8 @@ class LongPortPaperBroker(BasePaperBroker):
     ) -> List[dict]:
         """
         Inspect live resting LongPort orders during HKEx continuous auction:
-        If any order remains unfilled for >= `timeout_seconds` (60s), automatically step
-        to the latest L1 counter-party touch (`ask1` / `bid1`) via `replace_order`
-        (falling back to `cancel_order` + `submit_order` if exchange requires fresh order ID).
+        If any order remains unfilled for >= `timeout_seconds` (60s), step to the latest L1
+        counter-party touch (`ask1` / `bid1`) via `replace_order` (with verified-cancel fallback).
         Never modifies pre-open `NotReported` orders while market is closed.
         """
         from longport.openapi import OrderSide, OrderType, TimeInForceType
@@ -642,10 +776,10 @@ class LongPortPaperBroker(BasePaperBroker):
 
         ctx = self._trade_ctx()
         self._assert_paper_channel(ctx)
-        raw_orders = ctx.today_orders()
+        raw_orders = self._fetch_merged_raw_orders(ctx)
         candidates = [
             o for o in raw_orders
-            if str(o.status).split(".")[-1] in CHASEABLE_LP_STATUSES
+            if str(o.symbol) in LP_SYMBOL_META and str(o.status).split(".")[-1] in CHASEABLE_LP_STATUSES
         ]
         if not candidates:
             return []
@@ -668,7 +802,7 @@ class LongPortPaperBroker(BasePaperBroker):
             meta = resolve_lp_instrument(lp_sym)
             remark_s = str(getattr(o, "remark", "") or "")
             is_stop = ("AHStop" in remark_s) or ("止损" in remark_s)
-            sub_at_s = str(o.submitted_at)[:19] if getattr(o, "submitted_at", None) else ""
+            sub_at_iso = format_lp_timestamp(getattr(o, "submitted_at", None))
 
             entry = self.chase_tracker.get_entry(
                 order_id=oid,
@@ -676,7 +810,7 @@ class LongPortPaperBroker(BasePaperBroker):
                 side=side_u,
                 asset_type=meta.asset_type,
                 current_price=old_px,
-                submitted_at_str=sub_at_s,
+                submitted_at_str=sub_at_iso,
                 is_urgent_stop=is_stop,
                 now_ts=now_ts,
             )
@@ -710,33 +844,39 @@ class LongPortPaperBroker(BasePaperBroker):
             new_px = mlo.limit_price
             dec_px_str = f"{new_px:.4f}".rstrip("0").rstrip(".") if "." in f"{new_px:.4f}" else str(new_px)
 
-            # If price unchanged (already at slippage guard ceiling/floor), advance timestamp without wasting an API call
             if abs(new_px - old_px) < 1e-6:
                 self.chase_tracker.record_chase_replacement(oid, oid, new_px, now_ts=now_ts)
                 continue
 
             new_oid = oid
+            replaced_ok = False
             try:
                 ctx.replace_order(
                     order_id=oid,
                     quantity=Decimal(str(tot_qty)),
                     price=Decimal(dec_px_str),
                 )
+                replaced_ok = True
             except Exception:
-                # Fallback: cancel remaining order and immediately submit marketable replacement for unfilled shares
-                ctx.cancel_order(oid)
-                lp_side = OrderSide.Buy if side_u == "BUY" else OrderSide.Sell
-                tag_p = "AHStop" if entry.get("is_urgent_stop") else "AHChase"
-                rep = ctx.submit_order(
-                    symbol=lp_sym,
-                    order_type=OrderType.LO,
-                    side=lp_side,
-                    submitted_quantity=Decimal(str(rem_qty)),
-                    time_in_force=TimeInForceType.Day,
-                    submitted_price=Decimal(dec_px_str),
-                    remark=f"{tag_p}#{next_attempt} {lp_sym}"[:48],
-                )
-                new_oid = str(rep.order_id)
+                canceled_clean, verified_rem_qty = self._cancel_and_confirm_terminal(ctx, oid)
+                if canceled_clean and verified_rem_qty >= meta.lot_size:
+                    rem_qty = verified_rem_qty
+                    lp_side = OrderSide.Buy if side_u == "BUY" else OrderSide.Sell
+                    tag_p = "AHStop" if entry.get("is_urgent_stop") else "AHChase"
+                    rep = ctx.submit_order(
+                        symbol=lp_sym,
+                        order_type=OrderType.LO,
+                        side=lp_side,
+                        submitted_quantity=Decimal(str(rem_qty)),
+                        time_in_force=TimeInForceType.Day,
+                        submitted_price=Decimal(dec_px_str),
+                        remark=f"{tag_p}#{next_attempt} {lp_sym}"[:48],
+                    )
+                    new_oid = str(rep.order_id)
+                    replaced_ok = True
+
+            if not replaced_ok:
+                continue
 
             self.chase_tracker.record_chase_replacement(oid, new_oid, new_px, now_ts=now_ts)
             ev = {
@@ -771,68 +911,77 @@ class LongPortPaperBroker(BasePaperBroker):
         held_items = []
         for ch in pos_resp.channels:
             for p in ch.positions:
+                sym_s = str(p.symbol)
+                tot_q = int(float(p.quantity))
                 avail = int(float(p.available_quantity))
-                if avail > 0 and str(p.symbol) != LP_CASH_ANCHOR_SYMBOL:
-                    held_items.append((str(p.symbol), avail))
+                if tot_q > 0 and sym_s in LP_SYMBOL_META and sym_s != LP_CASH_ANCHOR_SYMBOL:
+                    held_items.append((sym_s, tot_q, avail))
         if not held_items:
             return []
 
-        open_sell_syms = {
-            str(o.symbol)
-            for o in ctx.today_orders()
-            if str(o.status).split(".")[-1] in ACTIVE_LP_ORDER_STATUSES and "Sell" in str(o.side)
-        }
-        hk_quotes = self.fetch_hk_quotes([s for s, _ in held_items])
+        active_sells_by_sym: Dict[str, list] = {}
+        for o in self._fetch_merged_raw_orders(ctx):
+            st = str(o.status).split(".")[-1]
+            if st in ACTIVE_LP_ORDER_STATUSES and "Sell" in str(o.side):
+                active_sells_by_sym.setdefault(str(o.symbol), []).append(o)
+
+        hk_quotes = self.fetch_hk_quotes([s for s, _, _ in held_items])
         hk_stops = compute_hk_proxy_chandelier_stops(self._provider)
         triggered: List[OrderRecord] = []
 
-        for lp_sym, avail_q in held_items:
-            if lp_sym in open_sell_syms:
-                continue
+        for lp_sym, tot_q, avail_q in held_items:
             stop_px = hk_stops.get(lp_sym, 0.0)
             q = hk_quotes.get(lp_sym)
-            if not q or q.price <= 0 or stop_px <= 0:
+            if not q or q.price <= 0 or stop_px <= 0 or q.price >= stop_px:
                 continue
-            if q.price < stop_px:
-                meta = resolve_lp_instrument(lp_sym)
-                sell_q = (avail_q // meta.lot_size) * meta.lot_size
-                if sell_q < meta.lot_size:
-                    continue
-                rec = self.place_order(
-                    symbol=lp_sym,
-                    side="SELL",
-                    qty=sell_q,
-                    market_price=q.price,
-                    fx_hkdcny=fx_hkdcny,
-                    trade_date=trade_date,
-                    stop_price=stop_px,
-                    reason=f"盘中触发ATR吊灯止损 (现价 HK${q.price:.3f} < 止损线 HK${stop_px:.3f})",
-                    is_market_open=True,
-                    bid1=q.bid1,
-                    ask1=q.ask1,
-                    is_urgent_stop=True,
-                )
-                append_audit_event(
-                    "LONGPORT_INTRADAY_STOP_LOSS",
-                    {
-                        "order_id": rec.order_id,
-                        "symbol": lp_sym,
-                        "qty": sell_q,
-                        "trigger_price": q.price,
-                        "stop_line": stop_px,
-                        "limit_price": rec.fill_price,
-                    },
-                )
-                get_notifier().notify_stop_loss(
-                    symbol=lp_sym,
-                    name=meta.name,
-                    qty=sell_q,
-                    trigger_price=q.price,
-                    stop_line=stop_px,
-                    limit_price=rec.fill_price,
-                    account_label="长桥官方模拟盘 (lb_papertrading)",
-                )
-                triggered.append(rec)
+
+            existing_sells = active_sells_by_sym.get(lp_sym, [])
+            if any("AHStop" in str(getattr(so, "remark", "") or "") for so in existing_sells):
+                continue
+            # Cancel any non-stop partial trim SELL order so full position stop-loss can execute!
+            for so in existing_sells:
+                self._cancel_and_confirm_terminal(ctx, str(so.order_id))
+                avail_q = tot_q
+
+            meta = resolve_lp_instrument(lp_sym)
+            sell_q = (avail_q // meta.lot_size) * meta.lot_size
+            if sell_q < meta.lot_size:
+                continue
+            rec = self.place_order(
+                symbol=lp_sym,
+                side="SELL",
+                qty=sell_q,
+                market_price=q.price,
+                fx_hkdcny=fx_hkdcny,
+                trade_date=trade_date,
+                stop_price=stop_px,
+                reason=f"盘中触发ATR吊灯止损 (现价 HK${q.price:.3f} < 止损线 HK${stop_px:.3f})",
+                is_market_open=True,
+                bid1=q.bid1,
+                ask1=q.ask1,
+                is_urgent_stop=True,
+            )
+            append_audit_event(
+                "LONGPORT_INTRADAY_STOP_LOSS",
+                {
+                    "order_id": rec.order_id,
+                    "symbol": lp_sym,
+                    "qty": sell_q,
+                    "trigger_price": q.price,
+                    "stop_line": stop_px,
+                    "limit_price": rec.fill_price,
+                },
+            )
+            get_notifier().notify_stop_loss(
+                symbol=lp_sym,
+                name=meta.name,
+                qty=sell_q,
+                trigger_price=q.price,
+                stop_line=stop_px,
+                limit_price=rec.fill_price,
+                account_label="长桥官方模拟盘 (lb_papertrading)",
+            )
+            triggered.append(rec)
 
         return triggered
 
@@ -845,14 +994,17 @@ class LongPortPaperBroker(BasePaperBroker):
     ) -> List[OrderRecord]:
         """
         Translate strategy target weights into exact HKEx board-lot Marketable Limit Orders on
-        LongPort's official `lb_papertrading` account, with full idempotency check against open orders.
+        LongPort's official `lb_papertrading` account:
+        - Enforces HKD native Chandelier stop entry gate (`hk_price >= hk_stop`) to prevent cross-market whipsaws.
+        - Enforces cumulative single-position (<=32%) & sector (<=62%) pre-trade risk caps.
+        - Sweeps residual unallocated sleeve HKD cash into `3053.HK` money-market ETF anchor.
         """
         ctx = self._trade_ctx()
         self._assert_paper_channel(ctx)
         blocked_syms = cooldown_lp_symbols or set()
         mkt_open = self._provider.is_market_open("HK")
+        hk_stops = compute_hk_proxy_chandelier_stops(self._provider)
 
-        # Aggregate target weights by mapped LongPort HKEx ticker (in case two CN signals share an ETF proxy)
         agg_weights: Dict[str, float] = {}
         proxy_meta: Dict[str, HKProxySpec] = {}
         source_map: Dict[str, List[str]] = {}
@@ -866,7 +1018,7 @@ class LongPortPaperBroker(BasePaperBroker):
             proxy_meta[p.lp_symbol] = p
             source_map.setdefault(p.lp_symbol, []).append(strat_sym)
 
-        # Current positions & open active orders on LongPort Paper Account
+        # Current strategy-managed positions on LongPort Paper Account (strictly isolated to LP_SYMBOL_META)
         pos_resp = ctx.stock_positions()
         cur_qty: Dict[str, int] = {}
         avail_qty: Dict[str, int] = {}
@@ -874,23 +1026,31 @@ class LongPortPaperBroker(BasePaperBroker):
             for pos in ch.positions:
                 s = str(pos.symbol)
                 q_i = int(float(pos.quantity))
-                if q_i > 0:
+                if q_i > 0 and s in LP_SYMBOL_META:
                     cur_qty[s] = q_i
                     avail_qty[s] = int(float(pos.available_quantity))
 
         self.budget_hkd = round(self.budget_cny / max(fx_hkdcny, 0.5), 2)
         open_order_syms: set[str] = set()
         active_orders = []
-        for o in ctx.today_orders():
+        raw_merged = self._fetch_merged_raw_orders(ctx)
+        has_any_fills = any(
+            str(o.symbol) in LP_SYMBOL_META
+            and (str(o.status).split(".")[-1] == "Filled" or int(float(getattr(o, "executed_quantity", 0) or 0)) > 0)
+            for o in raw_merged
+        )
+        for o in raw_merged:
+            if str(o.symbol) not in LP_SYMBOL_META:
+                continue
             st = str(o.status).split(".")[-1]
             if st in ACTIVE_LP_ORDER_STATUSES:
                 open_order_syms.add(str(o.symbol))
                 active_orders.append(o)
 
-        # Pre-trade budget reconciliation: if open pending buy orders exceed current budget_hkd * 1.02
-        # (e.g. after user changes configured principal from 100w to 20w), cancel stale orders cleanly to resize!
+        # Pre-open order reconciliation: if market is closed and there are pre-open `NotReported` BUY orders
+        # that exceed budget OR target superseded symbols (e.g. V1 -> V2 proxy upgrade), cancel & refresh cleanly!
         pending_buy_hkd = sum(
-            float(int(float(o.quantity)) - int(float(getattr(o, "executed_quantity", 0) or 0))) * float(o.price or 0.0)
+            max(0, int(float(o.quantity)) - int(float(getattr(o, "executed_quantity", 0) or 0))) * float(o.price or 0.0)
             for o in active_orders
             if "Buy" in str(o.side)
         )
@@ -898,43 +1058,58 @@ class LongPortPaperBroker(BasePaperBroker):
             "Buy" in str(o.side) and float(o.quantity) * float(o.price or 0.0) > self.budget_hkd * 0.45
             for o in active_orders
         )
-        if not cur_qty and (pending_buy_hkd > self.budget_hkd * 1.02 or has_oversized_leg):
+        has_superseded_preopen = (not mkt_open) and any(
+            "Buy" in str(o.side)
+            and str(o.status).split(".")[-1] in PREOPEN_UNREPORTED_STATUSES
+            and str(o.symbol) not in agg_weights
+            for o in active_orders
+        )
+        if (not cur_qty and (pending_buy_hkd > self.budget_hkd * 1.02 or has_oversized_leg)) or has_superseded_preopen:
             for o in list(active_orders):
-                if "Buy" in str(o.side):
+                st = str(o.status).split(".")[-1]
+                if "Buy" in str(o.side) and (not mkt_open or st in PREOPEN_UNREPORTED_STATUSES or not cur_qty):
                     ctx.cancel_order(str(o.order_id))
                     open_order_syms.discard(str(o.symbol))
+                    active_orders.remove(o)
                     append_audit_event(
-                        "BUDGET_RESIZE_CANCEL",
+                        "PREOPEN_RECONCILE_CANCEL",
                         {"order_id": str(o.order_id), "symbol": str(o.symbol), "new_budget_hkd": self.budget_hkd},
                     )
-            pending_buy_hkd = 0.0
+            pending_buy_hkd = sum(
+                max(0, int(float(o.quantity)) - int(float(getattr(o, "executed_quantity", 0) or 0))) * float(o.price or 0.0)
+                for o in active_orders
+                if "Buy" in str(o.side)
+            )
 
-        all_lp_syms = sorted(set(agg_weights.keys()) | set(cur_qty.keys()))
+        all_lp_syms = sorted(set(agg_weights.keys()) | set(cur_qty.keys()) | {LP_CASH_ANCHOR_SYMBOL})
         hk_quotes = self.fetch_hk_quotes(all_lp_syms)
         hk_prices = {s: q.price for s, q in hk_quotes.items() if q.price > 0}
 
-        # Use live sleeve equity (budget + realized/unrealized PnL) so sizing compounds accurately
-        balances = ctx.account_balance()
-        hkd_avail, hkd_frozen = self.budget_hkd, 0.0
-        if balances:
-            for ci in balances[0].cash_infos:
-                if str(ci.currency).upper() == "HKD":
-                    hkd_avail = float(ci.available_cash)
-                    hkd_frozen = float(ci.frozen_cash)
-                    break
+        # Filter out any proxy ticker whose live HKD price is currently below its own HKD Chandelier stop!
+        for lp_sym in list(agg_weights.keys()):
+            if lp_sym == LP_CASH_ANCHOR_SYMBOL:
+                continue
+            px_hk = hk_prices.get(lp_sym, 0.0)
+            st_hk = hk_stops.get(lp_sym, 0.0)
+            if px_hk > 0 and st_hk > 0 and px_hk < st_hk:
+                agg_weights.pop(lp_sym, None)
+
+        hkd_avail, hkd_frozen, hkd_frozen_fees = self._read_hkd_cash_pool(ctx)
         invested_hkd = sum(cur_qty.get(s, 0) * hk_prices.get(s, 0.0) for s in cur_qty)
         ledger = self.reconcile_sleeve_equity(
-            account_total_hkd=hkd_avail + hkd_frozen + invested_hkd,
+            account_total_hkd=hkd_avail + hkd_frozen + hkd_frozen_fees + invested_hkd,
             positions_mv_hkd=invested_hkd,
             pending_buy_hkd=pending_buy_hkd,
-            has_any_fills_or_positions=bool(cur_qty),
+            has_any_fills_or_positions=bool(cur_qty or has_any_fills),
             fx_hkdcny=fx_hkdcny,
             trade_date=trade_date,
         )
-        effective_sleeve_hkd = round(ledger["total_equity_cny"] / max(fx_hkdcny, 0.5), 2)
+        effective_sleeve_hkd = float(ledger["sleeve_equity_hkd"])
 
         submitted: List[OrderRecord] = []
         est_freed_sell_hkd = 0.0
+        post_sell_qty = dict(cur_qty)
+
         # 1. Process SELLs first
         for lp_sym in all_lp_syms:
             if lp_sym in open_order_syms:
@@ -952,7 +1127,7 @@ class LongPortPaperBroker(BasePaperBroker):
             tgt_lots = int((effective_sleeve_hkd * 0.985 * tw) // (px * lot)) if tw > 0 else 0
             tgt_q = tgt_lots * lot
             cur_w = (held * px) / max(effective_sleeve_hkd, 1.0)
-            if tw > 0 and abs(tw - cur_w) < 0.04:
+            if tw > 0 and lp_sym != LP_CASH_ANCHOR_SYMBOL and abs(tw - cur_w) < 0.04:
                 continue
             if held - tgt_q >= lot:
                 sell_q = min(avail_qty.get(lp_sym, held), ((held - tgt_q) // lot) * lot)
@@ -970,25 +1145,47 @@ class LongPortPaperBroker(BasePaperBroker):
                         ask1=q_obj.ask1 if q_obj else px,
                     )
                     est_freed_sell_hkd += sell_q * rec.fill_price * 0.996
+                    post_sell_qty[lp_sym] = max(0, held - sell_q)
                     submitted.append(rec)
 
-        # 2. Process BUYs through Independent Pre-Trade Risk Guardian (Zero-Margin Sequential Cash Cap)
+        # 2. Build cumulative existing holdings + open pending BUY exposure maps for PreTradeRiskGuardian
+        cur_sym_notional_hkd: Dict[str, float] = {}
+        cur_sec_notional_hkd: Dict[str, float] = {}
+        for s, q_rem in post_sell_qty.items():
+            if q_rem <= 0:
+                continue
+            val_hkd = q_rem * hk_prices.get(s, 0.0)
+            cur_sym_notional_hkd[s] = cur_sym_notional_hkd.get(s, 0.0) + val_hkd
+            cat = LP_SYMBOL_META[s].category if s in LP_SYMBOL_META else "OTHER"
+            if cat not in ("BOND", "CASH"):
+                cur_sec_notional_hkd[cat] = cur_sec_notional_hkd.get(cat, 0.0) + val_hkd
+
+        for o in active_orders:
+            if "Buy" in str(o.side):
+                s = str(o.symbol)
+                rem_q = max(0, int(float(o.quantity)) - int(float(getattr(o, "executed_quantity", 0) or 0)))
+                val_hkd = rem_q * float(o.price or 0.0)
+                cur_sym_notional_hkd[s] = cur_sym_notional_hkd.get(s, 0.0) + val_hkd
+                cat = LP_SYMBOL_META[s].category if s in LP_SYMBOL_META else "OTHER"
+                if cat not in ("BOND", "CASH"):
+                    cur_sec_notional_hkd[cat] = cur_sec_notional_hkd.get(cat, 0.0) + val_hkd
+
         remaining_sleeve_hkd = max(0.0, effective_sleeve_hkd - invested_hkd - pending_buy_hkd + est_freed_sell_hkd)
 
-        proposed_buys = []
+        # 3. Propose non-cash-anchor Alpha BUYs first, approve via RiskGuardian, then sweep residual cash into 3053.HK!
+        proposed_alpha_buys = []
         for lp_sym, tw in sorted(agg_weights.items(), key=lambda x: -x[1]):
-            if lp_sym in open_order_syms:
+            if lp_sym == LP_CASH_ANCHOR_SYMBOL or lp_sym in open_order_syms:
                 continue
             p = proxy_meta[lp_sym]
             q_obj = hk_quotes.get(lp_sym)
             px = q_obj.price if q_obj else 0.0
             if px <= 0:
                 continue
-            held = cur_qty.get(lp_sym, 0)
+            held = post_sell_qty.get(lp_sym, 0)
             cur_w = (held * px) / max(effective_sleeve_hkd, 1.0)
             if held > 0 and abs(tw - cur_w) < 0.04:
                 continue
-            # Size lots using marketable limit order price so cash reservation never overflows!
             mlo_est = compute_marketable_limit_price(
                 side="BUY",
                 market="HK",
@@ -1002,12 +1199,15 @@ class LongPortPaperBroker(BasePaperBroker):
             order_px = mlo_est.limit_price
             budget_for_sym = effective_sleeve_hkd * 0.985 * tw
             tgt_lots = int(budget_for_sym // (order_px * p.lot_size))
+            if tgt_lots == 0 and budget_for_sym >= order_px * p.lot_size * 0.85 and order_px * p.lot_size <= effective_sleeve_hkd * 0.31:
+                tgt_lots = 1
             tgt_q = tgt_lots * p.lot_size
             delta_q = ((tgt_q - held) // p.lot_size) * p.lot_size
             if delta_q >= p.lot_size:
-                proposed_buys.append(
+                proposed_alpha_buys.append(
                     {
                         "lp_symbol": lp_sym,
+                        "category": p.category,
                         "price": order_px,
                         "raw_last": px,
                         "bid1": q_obj.bid1 if q_obj else px,
@@ -1015,15 +1215,63 @@ class LongPortPaperBroker(BasePaperBroker):
                         "lot_size": p.lot_size,
                         "qty": delta_q,
                         "tw": tw,
-                        "is_cash_anchor": lp_sym == LP_CASH_ANCHOR_SYMBOL,
+                        "is_cash_anchor": False,
                         "sources": source_map.get(lp_sym, [lp_sym]),
                     }
                 )
 
         guardian = PreTradeRiskGuardian()
         approved_buys = guardian.enforce_sequential_cash_cap(
-            proposed_buys, available_cash=remaining_sleeve_hkd, total_equity=effective_sleeve_hkd
+            proposed_alpha_buys,
+            available_cash=remaining_sleeve_hkd,
+            total_equity=effective_sleeve_hkd,
+            current_symbol_notional=cur_sym_notional_hkd,
+            current_sector_notional=cur_sec_notional_hkd,
+            daily_return_pct=float(ledger["daily_return_pct"]),
+            current_drawdown_pct=float(ledger["max_drawdown_pct"]),
         )
+
+        # Residual cash sweep into 3053.HK money-market ETF so uninvested dead cash stays ~1.2%!
+        alpha_spent_hkd = sum(float(it["qty"]) * float(it["price"]) * 1.003 for it in approved_buys)
+        cash_after_alpha_hkd = max(0.0, remaining_sleeve_hkd - alpha_spent_hkd)
+        if LP_CASH_ANCHOR_SYMBOL not in open_order_syms and LP_CASH_ANCHOR_SYMBOL in hk_quotes:
+            mm_q = hk_quotes[LP_CASH_ANCHOR_SYMBOL]
+            mm_meta = LP_SYMBOL_META[LP_CASH_ANCHOR_SYMBOL]
+            mm_mlo = compute_marketable_limit_price(
+                side="BUY",
+                market="HK",
+                asset_type=mm_meta.asset_type,
+                last_price=mm_q.price,
+                bid1=mm_q.bid1,
+                ask1=mm_q.ask1,
+                ref_price=mm_q.price,
+                is_market_open=mkt_open,
+            )
+            spendable_for_mm = max(0.0, cash_after_alpha_hkd - effective_sleeve_hkd * 0.013)
+            mm_lots = int(spendable_for_mm // (mm_mlo.limit_price * mm_meta.lot_size * 1.003))
+            if mm_lots >= 1:
+                mm_approved = guardian.enforce_sequential_cash_cap(
+                    [
+                        {
+                            "lp_symbol": LP_CASH_ANCHOR_SYMBOL,
+                            "category": "BOND",
+                            "price": mm_mlo.limit_price,
+                            "raw_last": mm_q.price,
+                            "bid1": mm_q.bid1,
+                            "ask1": mm_q.ask1,
+                            "lot_size": mm_meta.lot_size,
+                            "qty": mm_lots * mm_meta.lot_size,
+                            "tw": round((mm_lots * mm_mlo.limit_price) / max(effective_sleeve_hkd, 1.0), 4),
+                            "is_cash_anchor": True,
+                            "sources": ["511010.SH"],
+                        }
+                    ],
+                    available_cash=cash_after_alpha_hkd,
+                    total_equity=effective_sleeve_hkd,
+                    current_symbol_notional=cur_sym_notional_hkd,
+                    current_sector_notional=cur_sec_notional_hkd,
+                )
+                approved_buys.extend(mm_approved)
 
         for item in approved_buys:
             lp_sym = item["lp_symbol"]

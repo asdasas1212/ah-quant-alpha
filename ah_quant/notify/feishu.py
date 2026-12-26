@@ -72,8 +72,8 @@ class FeishuNotifier:
     def _save_state(self, state: dict) -> None:
         cutoff = time.time() - 7 * 86400
         state["dedup"] = {k: v for k, v in state.get("dedup", {}).items() if float(v) >= cutoff}
-        state["notified_fills"] = list(state.get("notified_fills", []))[-400:]
-        state["notified_submissions"] = list(state.get("notified_submissions", []))[-400:]
+        state["notified_fills"] = list(dict.fromkeys(state.get("notified_fills", [])))[-400:]
+        state["notified_submissions"] = list(dict.fromkeys(state.get("notified_submissions", [])))[-400:]
         state["history"] = list(state.get("history", []))[-25:]
         self.state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -285,14 +285,17 @@ class FeishuNotifier:
         if not orders:
             return None
         state = self._load_state()
-        seen = set(state.get("notified_submissions", []))
-        fresh = [o for o in orders if str(o.get("order_id", "")) not in seen and "error" not in o]
+        ordered_seen = list(dict.fromkeys(state.get("notified_submissions", [])))
+        seen_set = set(ordered_seen)
+        fresh = [o for o in orders if str(o.get("order_id", "")) not in seen_set and "error" not in o]
         if not fresh:
             return None
 
+        batch = fresh[:8]
         lines = []
         tot_cny = 0.0
-        for o in fresh[:8]:
+        sent_ids: List[str] = []
+        for o in batch:
             oid = str(o.get("order_id", ""))
             side = o.get("side", "BUY")
             sym = o.get("symbol", "")
@@ -304,58 +307,73 @@ class FeishuNotifier:
             tot_cny += cny_val
             lines.append(f"- **{side}** `{sym}` ({name}) · `{qty:,}股` @ `{ccy} {px:.3f}` (约 `¥{cny_val:,.0f}`)")
             if oid:
-                seen.add(oid)
-
-        state["notified_submissions"] = list(seen)[-400:]
-        self._save_state(state)
+                sent_ids.append(oid)
 
         body = (
             f"**账户通道**：{account_label}\n"
-            f"**新增委托**：共 `{len(fresh)}` 笔 · 合计约 `¥{tot_cny:,.2f}`\n\n"
+            f"**新增委托**：共 `{len(batch)}` 笔 · 合计约 `¥{tot_cny:,.2f}`\n\n"
             + "\n".join(lines)
         )
-        return self.send_card(
-            title=f"策略自动发单通知 · {len(fresh)}笔委托已提交",
+        res = self.send_card(
+            title=f"策略自动发单通知 · {len(batch)}笔委托已提交",
             markdown_body=body,
             level="ORDER",
-            dedup_key=f"sub_{'_'.join(sorted(str(o.get('order_id','')) for o in fresh))}",
+            dedup_key=f"sub_{'_'.join(sorted(sent_ids))}",
             cooldown_seconds=60,
         )
+        if res.get("ok") or res.get("skipped"):
+            latest_state = self._load_state()
+            merged = list(dict.fromkeys(latest_state.get("notified_submissions", []) + sent_ids))[-400:]
+            latest_state["notified_submissions"] = merged
+            self._save_state(latest_state)
+        return res
 
     def detect_and_notify_fills(self, orders: List[dict], account_label: str) -> Optional[dict]:
         """Notify newly filled orders (each `order_id` notified strictly once across daemon restarts)."""
         state = self._load_state()
-        notified = set(state.get("notified_fills", []))
-        newly_filled = [
-            o for o in orders
-            if str(o.get("status", "")).upper() == "FILLED"
-            and str(o.get("order_id", ""))
-            and str(o.get("order_id", "")) not in notified
-        ]
+        ordered_notified = list(dict.fromkeys(state.get("notified_fills", [])))
+        notified_set = set(ordered_notified)
+        newly_filled = []
+        for o in orders:
+            oid = str(o.get("order_id", ""))
+            if not oid or oid in notified_set:
+                continue
+            st_u = str(o.get("status", "")).upper()
+            raw_u = str(o.get("raw_status", st_u)).upper()
+            exec_q = int(o.get("executed_qty", o.get("qty", 0)) or 0)
+            if st_u == "FILLED" or (raw_u == "PARTIALWITHDRAWAL" and exec_q > 0):
+                newly_filled.append(o)
         if not newly_filled:
             return None
 
+        batch = newly_filled[:8]
         lines = []
-        for o in newly_filled[:8]:
+        sent_ids: List[str] = []
+        for o in batch:
             oid = str(o["order_id"])
-            notified.add(oid)
+            sent_ids.append(oid)
             ccy = o.get("currency", "HKD")
             px = float(o.get("fill_price") or o.get("ref_price") or 0.0)
-            cny_val = abs(float(o.get("net_cash_delta_cny", 0.0)))
+            fill_q = int(o.get("executed_qty") or o.get("qty") or 0)
+            fx_r = float(o.get("fx_rate", 0.852) or 0.852)
+            cny_val = abs(float(o.get("net_cash_delta_cny", fill_q * px * (fx_r if ccy == "HKD" else 1.0))))
             lines.append(
                 f"- **{o.get('side')} 成交** `{o.get('symbol')}` ({o.get('name', '')}) · "
-                f"`{int(o.get('qty', 0)):,}股` @ `{ccy} {px:.3f}` (`¥{cny_val:,.2f}`)"
+                f"`{fill_q:,}股` @ `{ccy} {px:.3f}` (`¥{cny_val:,.2f}`)"
             )
 
-        state["notified_fills"] = list(notified)[-400:]
-        self._save_state(state)
-
-        body = f"**账户通道**：{account_label}\n**成交笔数**：`{len(newly_filled)}` 笔\n\n" + "\n".join(lines)
-        return self.send_card(
-            title=f"模拟盘成交通知 · {len(newly_filled)}笔订单已撮合",
+        body = f"**账户通道**：{account_label}\n**成交笔数**：`{len(batch)}` 笔\n\n" + "\n".join(lines)
+        res = self.send_card(
+            title=f"模拟盘成交通知 · {len(batch)}笔订单已撮合",
             markdown_body=body,
             level="FILL",
         )
+        if res.get("ok") or res.get("skipped"):
+            latest_state = self._load_state()
+            merged = list(dict.fromkeys(latest_state.get("notified_fills", []) + sent_ids))[-400:]
+            latest_state["notified_fills"] = merged
+            self._save_state(latest_state)
+        return res
 
     def notify_order_chased(
         self,

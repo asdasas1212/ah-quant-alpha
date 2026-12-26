@@ -87,41 +87,76 @@ class PreTradeRiskGuardian:
         proposed_buys: List[dict],
         available_cash: float,
         total_equity: float,
+        current_symbol_notional: Optional[Dict[str, float]] = None,
+        current_sector_notional: Optional[Dict[str, float]] = None,
+        daily_return_pct: float = 0.0,
+        current_drawdown_pct: float = 0.0,
     ) -> List[dict]:
         """
-        Enforce strict zero-margin sequential cash allocation across proposed BUY legs.
-        Each item in `proposed_buys` must have: `symbol`, `price`, `lot_size`, `qty`, `is_cash_anchor`.
-        Alpha legs are funded first; cash-anchor / lowest-priority legs automatically scale down
-        to fit strictly inside `available_cash - min_cash_reserve` with zero negative cash.
+        Enforce strict zero-margin sequential cash allocation + cumulative single-name (<=32%),
+        cumulative sector (<=62%), intraday circuit-breaker (-2.5%), and drawdown governor caps.
         """
+        risk_mult, _note = self.risk_budget_multiplier(current_drawdown_pct, daily_return_pct)
         min_reserve = max(0.0, total_equity * self.limits.min_cash_reserve_ratio)
         spendable = max(0.0, available_cash - min_reserve)
+
+        sym_held = dict(current_symbol_notional or {})
+        sec_held = dict(current_sector_notional or {})
 
         # Sort alpha positions ahead of cash/bond parking leg
         ordered = sorted(proposed_buys, key=lambda x: (1 if x.get("is_cash_anchor") else 0, -x["qty"] * x["price"]))
         approved: List[dict] = []
 
         for item in ordered:
+            is_anchor = bool(item.get("is_cash_anchor"))
+            if not is_anchor and risk_mult <= 0.0:
+                continue  # Intraday circuit breaker active: block all new risk entries
+
             px = float(item["price"])
             lot = int(item["lot_size"])
-            req_qty = int(item["qty"])
+            raw_req_qty = int(item["qty"])
+            req_qty = raw_req_qty if is_anchor else (int((raw_req_qty * risk_mult) // max(lot, 1)) * lot)
             if px <= 0 or lot <= 0 or req_qty < lot:
                 continue
 
-            max_single_notional = total_equity * (0.98 if item.get("is_cash_anchor") else self.limits.max_single_weight)
+            sym_key = str(item.get("lp_symbol") or item.get("symbol") or "")
+            raw_cat = item.get("category")
+            if not raw_cat and sym_key in ASSET_BY_SYMBOL:
+                raw_cat = ASSET_BY_SYMBOL[sym_key].category
+            cat_key = str(raw_cat or "UNSPECIFIED").upper()
+            existing_sym = float(sym_held.get(sym_key, 0.0))
+            existing_sec = float(sec_held.get(cat_key, 0.0))
+
+            if is_anchor:
+                rem_single_notional = max(0.0, total_equity * 0.985 - existing_sym)
+                rem_sector_notional = total_equity
+            else:
+                rem_single_notional = max(0.0, total_equity * self.limits.max_single_weight - existing_sym)
+                rem_sector_notional = (
+                    total_equity
+                    if cat_key in ("BOND", "CASH", "UNSPECIFIED", "OTHER")
+                    else max(0.0, total_equity * self.limits.max_sector_weight - existing_sec)
+                )
+
             unit_cost_with_fee = px * lot * (1.0 + self.limits.fee_buffer_ratio)
             max_lots_by_cash = int(spendable // unit_cost_with_fee)
-            max_lots_by_cap = int(max_single_notional // (px * lot))
+            max_lots_by_single = int(rem_single_notional // (px * lot))
+            max_lots_by_sector = int(rem_sector_notional // (px * lot))
             req_lots = req_qty // lot
 
-            final_lots = max(0, min(req_lots, max_lots_by_cash, max_lots_by_cap))
+            final_lots = max(0, min(req_lots, max_lots_by_cash, max_lots_by_single, max_lots_by_sector))
             if final_lots > 0:
                 final_qty = final_lots * lot
-                reserved = final_qty * px * (1.0 + self.limits.fee_buffer_ratio)
+                notional = final_qty * px
+                reserved = notional * (1.0 + self.limits.fee_buffer_ratio)
                 spendable = max(0.0, spendable - reserved)
+                if sym_key:
+                    sym_held[sym_key] = existing_sym + notional
+                if not is_anchor and cat_key not in ("BOND", "CASH"):
+                    sec_held[cat_key] = existing_sec + notional
                 out_item = dict(item)
                 out_item["qty"] = final_qty
-                out_item["risk_adjusted"] = final_qty != req_qty
+                out_item["risk_adjusted"] = final_qty != raw_req_qty
                 approved.append(out_item)
 
         return approved
