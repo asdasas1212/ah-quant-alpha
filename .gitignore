@@ -18,6 +18,8 @@ data/cache/
 data/runtime/
 data/*.db
 data/*.db-journal
+data/*.db-wal
+data/*.db-shm
 research/results/strategy_navs_2024_2026.csv
 
 # macOS

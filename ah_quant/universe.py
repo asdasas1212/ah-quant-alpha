@@ -126,3 +126,88 @@ def math_ceil_hkd(val: float) -> float:
     """Inland Revenue Ordinance (HK): stamp duty is rounded up to the nearest HK$1.00."""
     import math
     return float(max(1, math.ceil(val - 1e-9))) if val > 0 else 0.0
+
+
+# HKEx Second Schedule Spread Tables:
+# Part A: Equities (Stocks)
+_HK_STOCK_SPREAD_BANDS = (
+    (0.25, "0.001"),
+    (0.50, "0.005"),
+    (10.00, "0.01"),
+    (20.00, "0.02"),
+    (100.00, "0.05"),
+    (200.00, "0.10"),
+    (500.00, "0.20"),
+    (1000.00, "0.50"),
+    (2000.00, "1.00"),
+    (5000.00, "2.00"),
+    (9995.00, "5.00"),
+)
+
+# Part B: Exchange Traded Products (ETFs / Money-Market ETFs)
+_HK_ETF_SPREAD_BANDS = (
+    (2.00, "0.001"),
+    (5.00, "0.002"),
+    (10.00, "0.005"),
+    (20.00, "0.01"),
+    (100.00, "0.02"),
+    (9995.00, "0.05"),
+)
+
+
+def get_exchange_tick_size(price: float, market: str, asset_type: str = "STOCK") -> float:
+    """
+    Return exact exchange minimum price fluctuation (tick size) for SSE/SZSE and HKEx.
+    - CN STOCK: ¥0.01
+    - CN ETF:   ¥0.001
+    - HK STOCK: HKEx Part A Spread Table (0.001 .. 5.00)
+    - HK ETF:   HKEx Part B Spread Table (0.001 .. 0.05)
+    """
+    px = max(float(price), 0.01)
+    mkt = market.upper()
+    atype = asset_type.upper()
+    if mkt == "CN":
+        return 0.001 if atype == "ETF" else 0.01
+    bands = _HK_ETF_SPREAD_BANDS if atype == "ETF" else _HK_STOCK_SPREAD_BANDS
+    for upper, step_s in bands:
+        if px <= upper + 1e-9:
+            return float(step_s)
+    return float(bands[-1][1])
+
+
+def quantize_tick_price(
+    price: float,
+    market: str,
+    asset_type: str = "STOCK",
+    mode: str = "nearest",
+) -> float:
+    """
+    Quantize raw order price to an exact valid exchange tick multiple using Decimal math.
+    `mode`:
+      - `"nearest"`: round half-up to nearest valid tick
+      - `"ceil"` / `"buy"`: round UP to next valid tick (aggressive BUY / price floor)
+      - `"floor"` / `"sell"`: round DOWN to previous valid tick (aggressive SELL / price cap)
+    """
+    from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+
+    px = max(float(price), 0.001)
+    tick_f = get_exchange_tick_size(px, market, asset_type)
+    d_px = Decimal(f"{px:.6f}")
+    d_tick = Decimal(str(tick_f))
+
+    m = mode.lower()
+    if m in ("ceil", "up", "buy"):
+        rounding = ROUND_CEILING
+    elif m in ("floor", "down", "sell"):
+        rounding = ROUND_FLOOR
+    else:
+        rounding = ROUND_HALF_UP
+
+    steps = (d_px / d_tick).to_integral_value(rounding=rounding)
+    quantized = max(d_tick, steps * d_tick)
+    # Re-verify band boundary crossing (e.g. ceiling across 20.00 -> 20.05 on HK Stock)
+    tick_check = Decimal(str(get_exchange_tick_size(float(quantized), market, asset_type)))
+    if tick_check != d_tick:
+        steps2 = (quantized / tick_check).to_integral_value(rounding=rounding)
+        quantized = max(tick_check, steps2 * tick_check)
+    return float(quantized)

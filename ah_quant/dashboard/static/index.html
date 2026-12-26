@@ -488,6 +488,13 @@
         </svg>
         <span>报告</span>
       </button>
+      <button class="icon-btn" id="btn-feishu" onclick="triggerFeishuTest()" title="向绑定飞书发送实时监控自检卡片">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M22 2L11 13"></path>
+          <path d="M22 2l-7 20-4-9-9-4 20-7z"></path>
+        </svg>
+        <span>飞书推送</span>
+      </button>
       <button class="icon-btn" id="btn-sync" onclick="triggerSync()" title="同步最新实时行情与长桥官方模拟盘">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
@@ -878,8 +885,8 @@
       <div class="panel">
         <div class="panel-head">
           <div>
-            <div class="panel-title">券商官方模拟盘网关状态诊断</div>
-            <div class="panel-subtitle">长桥 OpenAPI 与富途 OpenD 模拟通道连接健康度与实盘隔离校验</div>
+            <div class="panel-title">交易执行与飞书实时推送网关状态诊断</div>
+            <div class="panel-subtitle">长桥 OpenAPI (对手价追单) · 飞书移动端卡片推送 · 富途 OpenD 通道健康度与实盘隔离校验</div>
           </div>
         </div>
         <div class="two-col" id="gateway-cards"></div>
@@ -925,26 +932,40 @@
 
     function updateSessionCountdown() {
       const now = new Date();
-      const day = now.getDay();
-      const hm = now.getHours() * 60 + now.getMinutes();
-      const isWeekday = day >= 1 && day <= 5;
-      const isOpen = isWeekday && ((hm >= 570 && hm <= 720) || (hm >= 780 && hm <= 960));
       const el = document.getElementById('lbl-countdown');
       if (!el) return;
-      if (isOpen) {
+      if (cachedOverview && (cachedOverview.cn_market_open || cachedOverview.hk_market_open)) {
         el.textContent = '连续竞价中';
         el.style.color = 'var(--down)';
         return;
       }
-      const next = new Date(now);
-      if (isWeekday && hm < 570) {
-        next.setHours(9, 30, 0, 0);
-      } else {
-        let add = 1;
-        if (day === 5) add = 3;
-        else if (day === 6) add = 2;
-        next.setDate(now.getDate() + add);
-        next.setHours(9, 30, 0, 0);
+      let next = null;
+      if (cachedOverview && cachedOverview.next_market_open_iso) {
+        const parsed = new Date(cachedOverview.next_market_open_iso);
+        if (!isNaN(parsed.getTime()) && parsed > now) {
+          next = parsed;
+        }
+      }
+      if (!next) {
+        const day = now.getDay();
+        const hm = now.getHours() * 60 + now.getMinutes();
+        const isWeekday = day >= 1 && day <= 5;
+        const isOpen = isWeekday && ((hm >= 570 && hm <= 720) || (hm >= 780 && hm <= 960));
+        if (isOpen) {
+          el.textContent = '连续竞价中';
+          el.style.color = 'var(--down)';
+          return;
+        }
+        next = new Date(now);
+        if (isWeekday && hm < 570) {
+          next.setHours(9, 30, 0, 0);
+        } else {
+          let add = 1;
+          if (day === 5) add = 3;
+          else if (day === 6) add = 2;
+          next.setDate(now.getDate() + add);
+          next.setHours(9, 30, 0, 0);
+        }
       }
       const diffMin = Math.max(1, Math.floor((next - now) / 60000));
       const h = Math.floor(diffMin / 60);
@@ -1056,6 +1077,23 @@
       showToast('已生成并导出机构级风控与策略归因报告');
     }
 
+    async function triggerFeishuTest() {
+      const btn = document.getElementById('btn-feishu');
+      if (btn) btn.style.opacity = '0.6';
+      try {
+        const res = await fetch('/api/notify/test', { method: 'POST' });
+        const d = await res.json();
+        if (d.ok) {
+          showToast('飞书实时交易自检卡片已送达手机');
+        } else {
+          showToast('飞书推送未送达: ' + (d.error || d.reason || '请检查配置'));
+        }
+        if (currentView === 'replay') loadGateways();
+      } finally {
+        if (btn) btn.style.opacity = '1';
+      }
+    }
+
     async function triggerSync() {
       const btn = document.getElementById('btn-sync');
       btn.classList.add('spinning');
@@ -1080,6 +1118,7 @@
       document.getElementById('led-hk').className = 'led ' + (data.hk_market_open ? 'open' : 'standby');
       document.getElementById('lbl-hk').textContent = '港股 ' + (data.hk_market_open ? '交易中' : '休市');
       document.getElementById('lbl-fx').textContent = Number(data.fx_hkdcny).toFixed(4);
+      updateSessionCountdown();
 
       const regime = (data.heartbeat && data.heartbeat.market_regime) || 'STRUCTURAL_ROTATION';
       document.getElementById('tag-regime').textContent = 'REGIME · ' + regime;
@@ -1832,14 +1871,15 @@
     async function loadGateways() {
       const res = await fetch('/api/brokers');
       const b = await res.json();
-      document.getElementById('gateway-cards').innerHTML = [b.longport, b.futu].map(item => `
+      const cards = [b.longport, b.feishu, b.futu].filter(Boolean);
+      document.getElementById('gateway-cards').innerHTML = cards.map(item => `
         <div class="gateway-card">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
             <div style="display:flex;align-items:center;gap:8px">
               <span class="led ${item.ready ? 'open' : 'standby'}"></span>
               <strong style="font-size:13px">${item.broker}</strong>
             </div>
-            <span class="chip ${item.ready ? 'chip-down' : 'chip-neutral'}">${item.ready ? 'CONNECTED · PAPER ONLY' : 'STANDBY'}</span>
+            <span class="chip ${item.ready ? 'chip-down' : 'chip-neutral'}">${item.ready ? (item.transport_mode ? 'ACTIVE · MOBILE PUSH' : 'CONNECTED · PAPER ONLY') : 'STANDBY'}</span>
           </div>
           <ul class="gateway-list">
             ${item.setup_guide.map(g => `<li>· ${g.replace(/^\d+\.\s*/, '')}</li>`).join('')}

@@ -27,8 +27,13 @@ from fastapi.responses import FileResponse, JSONResponse
 from ah_quant.backtest.engine import run_full_empirical_suite
 from ah_quant.broker.futu_adapter import FutuPaperBroker
 from ah_quant.broker.local_paper import LocalPaperBroker
-from ah_quant.broker.longport_adapter import CN_TO_HK_PROXY, LongPortPaperBroker
+from ah_quant.broker.longport_adapter import (
+    CN_TO_HK_PROXY,
+    LongPortPaperBroker,
+    compute_hk_proxy_chandelier_stops,
+)
 from ah_quant.data.market_data import MarketDataProvider
+from ah_quant.notify.feishu import get_notifier
 from ah_quant.risk.guardian import compute_portfolio_risk_report
 from ah_quant.runner.paper_daemon import InteractiveReplaySession, PaperTradingDaemon
 from ah_quant.strategy.factors import calc_atr, calc_rsi
@@ -174,20 +179,20 @@ def api_overview(
         orders = lp.get_orders(fx_hkdcny=fx)
         # Provide walk-forward 90d curve as pre-inception strategy trajectory when official account is on Day 0
         wf_nav = LocalPaperBroker(account_id="walkforward_90d").get_nav_history()
-        if len(positions) == 0:
+        lp_nav = lp.get_nav_history()
+        if len(positions) == 0 and len(lp_nav) == 0:
             is_new_inception = True
             nav_history = _enrich_nav_with_drawdown(wf_nav)
         else:
-            nav_history = _enrich_nav_with_drawdown(
-                [
-                    {
-                        "trade_date": dt.date.today().isoformat(),
-                        "total_equity_cny": summary.total_equity_cny,
-                        "total_return_pct": summary.total_return_pct,
-                        "benchmark_return_pct": 0.0,
-                    }
-                ]
-            )
+            raw_lp_nav = lp_nav or [
+                {
+                    "trade_date": dt.date.today().isoformat(),
+                    "total_equity_cny": summary.total_equity_cny,
+                    "total_return_pct": summary.total_return_pct,
+                    "benchmark_return_pct": 0.0,
+                }
+            ]
+            nav_history = _enrich_nav_with_drawdown(raw_lp_nav)
     else:
         fallback_id = "walkforward_90d" if account_id == "longport_paper" else account_id
         broker = LocalPaperBroker(account_id=fallback_id)
@@ -206,11 +211,16 @@ def api_overview(
         except Exception:
             pass
 
-    live_stops = _compute_live_chandelier_stops()
-    for p in positions:
-        canon = _HK_PROXY_TO_CANONICAL.get(p["symbol"], p["symbol"])
-        if canon in live_stops:
-            p["stop_price"] = live_stops[canon]
+    if account_id == "longport_paper":
+        hk_stops = compute_hk_proxy_chandelier_stops(_provider) if positions else {}
+        for p in positions:
+            if p["symbol"] in hk_stops:
+                p["stop_price"] = hk_stops[p["symbol"]]
+    else:
+        live_stops = _compute_live_chandelier_stops()
+        for p in positions:
+            if p["symbol"] in live_stops:
+                p["stop_price"] = live_stops[p["symbol"]]
 
     summary_dict = summary.to_dict()
     allocation = _build_allocation_blueprint(
@@ -232,9 +242,11 @@ def api_overview(
             "server_time": now_dt.isoformat(timespec="seconds"),
             "cn_market_open": _provider.is_market_open("CN", now_dt),
             "hk_market_open": _provider.is_market_open("HK", now_dt),
+            "next_market_open_iso": _provider.next_market_open_iso("HK", now_dt),
             "fx_hkdcny": fx,
             "is_pre_inception_curve": is_new_inception,
             "heartbeat": heartbeat,
+            "feishu": get_notifier().check_health(),
             "summary": summary_dict,
             "allocation": allocation,
             "risk": risk_report,
@@ -448,23 +460,51 @@ def api_research():
 def api_brokers():
     futu_health = FutuPaperBroker().check_gateway_health()
     lp_health = LongPortPaperBroker().check_gateway_health()
+    feishu_health = get_notifier().check_health()
     return JSONResponse(
         {
             "active_mode": "longport" if lp_health.get("ready") else "local_paper",
             "local_engine": {
-                "broker": "本地机构级 A+H 仿真撮合引擎 (SQLite 持久化)",
+                "broker": "本地机构级 A+H 仿真撮合引擎 (SQLite WAL 持久化)",
                 "ready": True,
                 "features": [
                     "A股 T+1 交割锁定 (当日买入冻结 t1_frozen_qty，次一交易日自动解冻)",
                     "港股 T+0 回转交易与实时港元/人民币 (whHKDCNY) 汇率折算",
                     "精确交易成本: A股万1.5佣金(最低5元)+卖出万5印花税; 港股万3佣金(最低15港元)+双边千1印花税; 场内ETF免印花税",
-                    "A股 10%/20% 涨跌停封板拒单校验与各市场最小整手 (100/200/500/1000股) 约束",
+                    "对手价可成交限价单 (Marketable Limit Order) + 港交所 Part A/B 最小报价单位量化校验",
                 ],
             },
             "futu": futu_health,
             "longport": lp_health,
+            "feishu": feishu_health,
         }
     )
+
+
+@app.post("/api/notify/test")
+def api_notify_test():
+    lp = LongPortPaperBroker()
+    fx = _provider.fetch_fx_hkdcny()
+    pending_cnt = 0
+    eq_cny = lp.budget_cny
+    if lp.is_configured():
+        try:
+            s = lp.get_account_summary({}, fx)
+            pending_cnt = s.pending_order_count
+            eq_cny = s.total_equity_cny
+        except Exception:
+            pass
+    res = get_notifier().send_card(
+        title="AH-Quant-Alpha 终端手动推送自检",
+        subtitle="长桥官方模拟盘 (lb_papertrading) + 飞书实时监控在线",
+        markdown_body=(
+            f"- **账户净值**：`¥{eq_cny:,.2f}` (实时汇率 `1 HKD = {fx:.4f} CNY`)\n"
+            f"- **在途预埋/挂单**：`{pending_cnt}` 笔 · 下次开盘 `{_provider.next_market_open_iso('HK')}`\n"
+            "- **算法护航**：对手买一/卖一可成交限价单 + 60秒未成交自动改单追单 + 盘中ATR止损秒推"
+        ),
+        level="INFO",
+    )
+    return JSONResponse(res)
 
 
 @app.post("/api/sync")

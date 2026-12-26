@@ -40,8 +40,11 @@ class LocalPaperBroker(BasePaperBroker):
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
         return conn
 
     def _init_db(self) -> None:
@@ -322,9 +325,17 @@ class LocalPaperBroker(BasePaperBroker):
         return self._record_order(rec, stop_price)
 
     def sweep_pending_orders(
-        self, live_prices: Dict[str, float], prev_closes: Dict[str, float], fx_hkdcny: float, trade_date: str, open_markets: set[str]
+        self,
+        live_prices: Dict[str, float],
+        prev_closes: Dict[str, float],
+        fx_hkdcny: float,
+        trade_date: str,
+        open_markets: set[str],
+        live_quotes: Optional[Dict[str, object]] = None,
     ) -> List[OrderRecord]:
-        """Execute queued `PENDING_OPEN` orders for markets that are now open."""
+        """Execute queued `PENDING_OPEN` orders for markets that are now open using L1 touch marketable limit pricing."""
+        from ah_quant.execution.algo import compute_marketable_limit_price
+
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM orders WHERE account_id = ? AND status = 'PENDING_OPEN' ORDER BY CASE side WHEN 'SELL' THEN 0 ELSE 1 END, created_at ASC",
@@ -337,14 +348,36 @@ class LocalPaperBroker(BasePaperBroker):
             if mkt not in open_markets:
                 continue
             sym = row["symbol"]
-            px = live_prices.get(sym, float(row["ref_price"]))
+            spec = ASSET_BY_SYMBOL[sym]
+            ref_px = float(row["ref_price"])
+            px = live_prices.get(sym, ref_px)
+            q_obj = live_quotes.get(sym) if live_quotes else None
+            bid1 = float(getattr(q_obj, "bid1", 0.0) or px)
+            ask1 = float(getattr(q_obj, "ask1", 0.0) or px)
+            mlo = compute_marketable_limit_price(
+                side=row["side"],
+                market=spec.market,
+                asset_type=spec.asset_type,
+                last_price=px,
+                bid1=bid1,
+                ask1=ask1,
+                ref_price=ref_px,
+                is_market_open=True,
+            )
+            # If opening gap exceeds marketable limit slippage bound, keep touch execution realistic or clamp check
+            exec_touch_px = ask1 if row["side"] == "BUY" else bid1
+            if (row["side"] == "BUY" and exec_touch_px > mlo.limit_price + 1e-6) or (
+                row["side"] == "SELL" and exec_touch_px < mlo.limit_price - 1e-6
+            ):
+                # Gap exceeded 1.2% marketable limit protection: leave PENDING_OPEN for 60s re-quote!
+                continue
             with self._connect() as conn:
                 conn.execute("DELETE FROM orders WHERE order_id = ?", (row["order_id"],))
             filled = self.place_order(
                 symbol=sym,
                 side=row["side"],
                 qty=int(row["qty"]),
-                market_price=px,
+                market_price=exec_touch_px,
                 fx_hkdcny=fx_hkdcny,
                 trade_date=trade_date,
                 prev_close=prev_closes.get(sym),

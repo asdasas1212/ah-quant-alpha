@@ -24,8 +24,9 @@ from typing import Dict, Optional
 import pandas as pd
 
 from ah_quant.broker.local_paper import LocalPaperBroker
-from ah_quant.broker.longport_adapter import LongPortPaperBroker
+from ah_quant.broker.longport_adapter import LP_CASH_ANCHOR_SYMBOL, LongPortPaperBroker, resolve_lp_instrument
 from ah_quant.data.market_data import MarketDataProvider
+from ah_quant.notify.feishu import get_notifier
 from ah_quant.strategy.structural_alpha import AHStructuralAlphaStrategy, StrategyConfig
 from ah_quant.universe import ASSET_BY_SYMBOL, DEFENSIVE_BOND_SYMBOL
 
@@ -63,7 +64,25 @@ class PaperTradingDaemon:
         self.live_broker = LocalPaperBroker("live_paper", self.initial_capital, db_path=db_path)
         self.wf_broker = LocalPaperBroker("walkforward_90d", self.initial_capital, db_path=db_path)
         self.lp_broker = LongPortPaperBroker(float(self.app_cfg.get("longport_budget_cny", self.initial_capital)))
+        self.notifier = get_notifier()
         self.heartbeat_path = RUNTIME_DIR / "daemon_heartbeat.json"
+        self.daemon_state_path = RUNTIME_DIR / "daemon_state.json"
+
+    def _load_daemon_state(self) -> dict:
+        if self.daemon_state_path.exists():
+            try:
+                return json.loads(self.daemon_state_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        return {
+            "last_lp_rebalance_date": "",
+            "last_lp_signal_date": "",
+            "lp_stop_cooldown": {},
+            "local_stop_cooldown": {},
+        }
+
+    def _save_daemon_state(self, state: dict) -> None:
+        self.daemon_state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def bootstrap_walkforward_account(self, lookback_sessions: int = 90, force: bool = False) -> dict:
         """
@@ -162,7 +181,7 @@ class PaperTradingDaemon:
                 else:
                     # Latest trading day close: queue orders as PENDING_OPEN for next trading session!
                     self.wf_broker.clear_pending_orders()
-                    next_open_dt = _next_weekday_str(dt_ts.date())
+                    next_open_dt = self.provider.next_trading_day_str(dt_ts.date(), "CN")
                     for leg in plan.orders:
                         self.wf_broker.place_order(
                             symbol=leg.symbol,
@@ -214,14 +233,20 @@ class PaperTradingDaemon:
                 live_prices[s] = float(close_df.iloc[-1][s])
 
         swept_orders = []
+        d_state = self._load_daemon_state()
+        cooldown_exp = (now_dt.date() + dt.timedelta(days=max(7, self.strat_cfg.cooldown_days + 2))).isoformat()
+
         if open_markets:
             self.live_broker.advance_trading_day(today_s)
             swept_orders = [
                 o.to_dict()
                 for o in self.live_broker.sweep_pending_orders(
-                    live_prices, prev_closes, fx, today_s, open_markets
+                    live_prices, prev_closes, fx, today_s, open_markets, live_quotes=quotes
                 )
             ]
+            if swept_orders and self.app_cfg.get("broker_mode") != "longport":
+                self.notifier.detect_and_notify_fills(swept_orders, "本地20万A+H仿真账本")
+
             # Intraday Chandelier ATR Stop-Loss guard on open markets
             positions = self.live_broker.get_positions(live_prices, fx, as_of_date=today_s)
             for p in positions:
@@ -230,17 +255,30 @@ class PaperTradingDaemon:
                         spec = ASSET_BY_SYMBOL[p.symbol]
                         sell_q = (p.sellable_qty // spec.lot_size) * spec.lot_size
                         if sell_q > 0:
-                            self.live_broker.place_order(
+                            q_obj = quotes.get(p.symbol)
+                            exec_px = float(q_obj.bid1) if (q_obj and q_obj.bid1 > 0) else live_prices[p.symbol]
+                            stop_rec = self.live_broker.place_order(
                                 symbol=p.symbol,
                                 side="SELL",
                                 qty=sell_q,
-                                market_price=live_prices[p.symbol],
+                                market_price=exec_px,
                                 fx_hkdcny=fx,
                                 trade_date=today_s,
                                 prev_close=prev_closes.get(p.symbol),
                                 stop_price=p.stop_price,
                                 reason=f"盘中触发ATR吊灯风控止损 (现价 {live_prices[p.symbol]} < 止损线 {p.stop_price})",
                             )
+                            d_state.setdefault("local_stop_cooldown", {})[p.symbol] = cooldown_exp
+                            if self.app_cfg.get("broker_mode") != "longport":
+                                self.notifier.notify_stop_loss(
+                                    symbol=p.symbol,
+                                    name=spec.name,
+                                    qty=sell_q,
+                                    trigger_price=live_prices[p.symbol],
+                                    stop_line=p.stop_price,
+                                    limit_price=stop_rec.fill_price,
+                                    account_label="本地20万A+H仿真账本",
+                                )
 
         positions = self.live_broker.get_positions(live_prices, fx)
         summary = self.live_broker.get_account_summary(live_prices, fx)
@@ -264,11 +302,11 @@ class PaperTradingDaemon:
         )
 
         # If markets are closed and account has no positions yet (or needs next-open rebalance),
-        # persist exact next-session `PENDING_OPEN` order book so user can review & auto-execute Monday 09:30!
+        # persist exact next-session `PENDING_OPEN` order book so user can review & auto-execute at next 09:30!
         if not open_markets:
-            next_session_dt = _next_weekday_str(now_dt.date())
             self.live_broker.clear_pending_orders()
             for leg in plan.orders:
+                next_session_dt = self.provider.next_trading_day_str(now_dt.date(), leg.market)
                 self.live_broker.place_order(
                     symbol=leg.symbol,
                     side=leg.side,
@@ -277,7 +315,7 @@ class PaperTradingDaemon:
                     fx_hkdcny=fx,
                     trade_date=next_session_dt,
                     stop_price=leg.stop_price,
-                    reason=f"[预约 {next_session_dt} 09:30 开盘自动委托] {leg.reason}",
+                    reason=f"[预约 {next_session_dt} 09:30 开盘对手价委托] {leg.reason}",
                     queue_if_closed=True,
                     is_market_open=False,
                 )
@@ -298,25 +336,87 @@ class PaperTradingDaemon:
             )
 
         lp_submitted = []
+        lp_chased = []
+        lp_stopped = []
         if self.app_cfg.get("broker_mode") == "longport" and self.lp_broker.is_configured():
             try:
-                lp_plan = self.strategy.build_live_rebalance_plan(
-                    high_df,
-                    low_df,
-                    close_df,
-                    live_prices=live_prices,
-                    current_positions={},
-                    available_sellable_qty={},
-                    portfolio_equity_cny=self.lp_broker.budget_cny,
-                    fx_hkdcny=fx,
-                    ignore_cn_lot_cap=True,
+                # 1. Detect newly filled LongPort orders & push instant Feishu mobile report
+                lp_orders_now = self.lp_broker.get_orders(fx_hkdcny=fx)
+                self.notifier.detect_and_notify_fills(lp_orders_now, "长桥官方模拟盘 (lb_papertrading)")
+
+                # 2. During HKEx continuous trading hours: chase >60s unfilled orders & guard ATR trailing stops
+                if hk_open:
+                    lp_chased = self.lp_broker.chase_stale_orders(timeout_seconds=60.0, max_attempts=3)
+                    lp_stop_recs = self.lp_broker.check_intraday_stops(fx_hkdcny=fx, trade_date=today_s)
+                    for sr in lp_stop_recs:
+                        d_state.setdefault("lp_stop_cooldown", {})[sr.symbol] = cooldown_exp
+                        lp_stopped.append(sr.to_dict())
+
+                # 3. Prune expired stop-loss cooldowns
+                active_lp_cooldowns = {
+                    sym for sym, exp_dt in d_state.get("lp_stop_cooldown", {}).items() if exp_dt >= today_s
+                }
+                d_state["lp_stop_cooldown"] = {
+                    sym: exp_dt for sym, exp_dt in d_state.get("lp_stop_cooldown", {}).items() if exp_dt >= today_s
+                }
+
+                # 4. Determine whether scheduled multi-factor rebalance or bootstrap sync should execute
+                lp_positions_now = self.lp_broker.get_positions(live_prices, fx)
+                lp_summary_now = self.lp_broker.get_account_summary(live_prices, fx)
+                has_active_lp_orders = any(o["status"] == "PENDING_OPEN" for o in lp_orders_now)
+
+                last_reb_dt = str(d_state.get("last_lp_rebalance_date", "") or "")
+                if lp_positions_now and not last_reb_dt:
+                    # Anchor rebalance clock once initial opening orders fill
+                    last_reb_dt = today_s
+                    d_state["last_lp_rebalance_date"] = last_reb_dt
+
+                sessions_elapsed = 999
+                if last_reb_dt:
+                    sessions_elapsed = int((close_df.index > pd.Timestamp(last_reb_dt)).sum())
+                    if hk_open and today_s > last_reb_dt and str(close_df.index[-1].date()) < today_s:
+                        sessions_elapsed += 1
+
+                is_uninvested_bootstrap = (len(lp_positions_now) == 0 and not has_active_lp_orders)
+                is_scheduled_rebalance = (
+                    len(lp_positions_now) > 0 and sessions_elapsed >= self.strat_cfg.rebalance_interval_days
                 )
-                lp_submitted = [
-                    r.to_dict()
-                    for r in self.lp_broker.sync_target_weights(lp_plan.target_weights, fx, today_s)
-                ]
+                pending_buy_cny = sum(
+                    abs(float(o["net_cash_delta_cny"]))
+                    for o in lp_orders_now
+                    if o["status"] == "PENDING_OPEN" and o["side"] == "BUY"
+                )
+                needs_budget_resize = (not lp_positions_now and pending_buy_cny > self.lp_broker.budget_cny * 1.03)
+
+                if is_uninvested_bootstrap or is_scheduled_rebalance or bool(lp_stopped) or needs_budget_resize:
+                    lp_plan = self.strategy.build_live_rebalance_plan(
+                        high_df,
+                        low_df,
+                        close_df,
+                        live_prices=live_prices,
+                        current_positions={},
+                        available_sellable_qty={},
+                        portfolio_equity_cny=lp_summary_now.total_equity_cny,
+                        fx_hkdcny=fx,
+                        ignore_cn_lot_cap=True,
+                    )
+                    lp_submitted = [
+                        r.to_dict()
+                        for r in self.lp_broker.sync_target_weights(
+                            lp_plan.target_weights,
+                            fx,
+                            today_s,
+                            cooldown_lp_symbols=active_lp_cooldowns,
+                        )
+                    ]
+                    if is_scheduled_rebalance and lp_submitted:
+                        d_state["last_lp_rebalance_date"] = today_s
+                    d_state["last_lp_signal_date"] = lp_plan.signal_date
             except Exception as lp_exc:
                 lp_submitted = [{"error": str(lp_exc)}]
+                self.notifier.notify_system_alert(str(lp_exc), "长桥OpenAPI同步异常")
+
+        self._save_daemon_state(d_state)
 
         status_payload = {
             "daemon_status": "RUNNING",
@@ -324,6 +424,7 @@ class PaperTradingDaemon:
             "last_heartbeat": now_dt.isoformat(timespec="seconds"),
             "cn_market_open": cn_open,
             "hk_market_open": hk_open,
+            "next_hk_open": self.provider.next_market_open_iso("HK", now_dt),
             "fx_hkdcny": fx,
             "signal_date": plan.signal_date,
             "market_regime": plan.market_regime,
@@ -331,6 +432,8 @@ class PaperTradingDaemon:
             "swept_orders_count": len(swept_orders),
             "pending_orders_count": len(self.live_broker.get_orders(status="PENDING_OPEN")),
             "longport_new_orders": len(lp_submitted),
+            "longport_chased_orders": len(lp_chased),
+            "longport_stopped_orders": len(lp_stopped),
         }
         with open(self.heartbeat_path, "w", encoding="utf-8") as f:
             json.dump(status_payload, f, ensure_ascii=False, indent=2)
@@ -350,6 +453,7 @@ class PaperTradingDaemon:
                 }
                 with open(self.heartbeat_path, "w", encoding="utf-8") as f:
                     json.dump(err_payload, f, ensure_ascii=False, indent=2)
+                self.notifier.notify_system_alert(str(exc), "守护进程主循环异常")
             # Poll every 30s during market hours, every 180s off-hours
             now_dt = dt.datetime.now()
             is_any_open = self.provider.is_market_open("CN", now_dt) or self.provider.is_market_open("HK", now_dt)

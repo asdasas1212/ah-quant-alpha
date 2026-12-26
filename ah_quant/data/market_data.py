@@ -7,9 +7,10 @@ Fallback: AKShare Eastmoney (`stock_zh_a_hist_em` / `fund_etf_hist_em` / `stock_
 from __future__ import annotations
 
 import datetime as dt
+import time
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import pandas as pd
 import requests
@@ -17,6 +18,50 @@ import requests
 from ah_quant.universe import ASSET_BY_SYMBOL, AssetSpec, UNIVERSE
 
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "cache"
+
+# Official SSE/SZSE (CN) & HKEx (HK) Public Market Holidays (2026-2027)
+CN_HOLIDAYS: Set[str] = {
+    # 2026 CN Holidays
+    "2026-01-01", "2026-01-02",
+    "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20", "2026-02-23",
+    "2026-04-06",
+    "2026-05-01", "2026-05-04", "2026-05-05",
+    "2026-06-19",
+    "2026-09-25",
+    "2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06", "2026-10-07",
+    # 2027 CN Holidays (New Year, Spring Festival, Qingming, Labour Day, Dragon Boat, Mid-Autumn, National Day)
+    "2027-01-01",
+    "2027-02-05", "2027-02-08", "2027-02-09", "2027-02-10", "2027-02-11", "2027-02-12",
+    "2027-04-05",
+    "2027-05-03", "2027-05-04", "2027-05-05",
+    "2027-06-09",
+    "2027-09-15",
+    "2027-10-01", "2027-10-04", "2027-10-05", "2027-10-06", "2027-10-07",
+}
+
+HK_HOLIDAYS: Set[str] = {
+    # 2026 HKEx Holidays
+    "2026-01-01",
+    "2026-02-17", "2026-02-18", "2026-02-19",
+    "2026-04-03", "2026-04-06", "2026-04-07",
+    "2026-05-01", "2026-05-25",
+    "2026-06-19",
+    "2026-07-01",
+    "2026-09-26",
+    "2026-10-01", "2026-10-19",
+    "2026-12-25",
+    # 2027 HKEx Holidays (New Year, Lunar New Year, Good Friday/Easter, Ching Ming, Labour Day, Buddha, Tuen Ng, HKSAR, Mid-Autumn, National Day, Chung Yeung, Christmas)
+    "2027-01-01",
+    "2027-02-08", "2027-02-09",
+    "2027-03-26", "2027-03-29",
+    "2027-04-05",
+    "2027-05-03", "2027-05-13",
+    "2027-06-09",
+    "2027-07-01",
+    "2027-09-16",
+    "2027-10-01", "2027-10-08",
+    "2027-12-27",
+}
 
 
 @dataclass
@@ -86,8 +131,10 @@ class MarketDataProvider:
                 prev_close = _safe_float(parts[4]) or price
                 open_p = _safe_float(parts[5]) or price
                 vol = _safe_float(parts[6])
-                bid1 = _safe_float(parts[9]) or price
-                ask1 = _safe_float(parts[19]) or price
+                raw_bid = _safe_float(parts[9]) or price
+                raw_ask = _safe_float(parts[19]) or price
+                bid1 = min(raw_bid, raw_ask) if (raw_bid > 0 and raw_ask > 0) else price
+                ask1 = max(raw_bid, raw_ask) if (raw_bid > 0 and raw_ask > 0) else price
                 high_p = _safe_float(parts[33]) or price
                 low_p = _safe_float(parts[34]) or price
                 ts = parts[30].strip()
@@ -134,21 +181,78 @@ class MarketDataProvider:
                     )
         return quotes
 
+    def fetch_hk_l1_quotes(self, lp_symbols: List[str]) -> Dict[str, LiveQuote]:
+        """Batch-fetch real-time HKEx Level-1 quotes (bid1/ask1/last/prev_close) for LongPort HK tickers."""
+        if not lp_symbols:
+            return {}
+        clean_syms = sorted({f"{int(s.split('.')[0])}.HK" for s in lp_symbols if s.endswith(".HK")})
+        t_codes = [f"hk{s.split('.')[0].zfill(5)}" for s in clean_syms]
+        out: Dict[str, LiveQuote] = {}
+        try:
+            resp = self._session.get(f"https://qt.gtimg.cn/q={','.join(t_codes)}", timeout=5)
+            resp.encoding = "gbk"
+            for line in resp.text.strip().splitlines():
+                if "=" not in line:
+                    continue
+                _lhs, rhs = line.split("=", 1)
+                parts = rhs.strip().strip('";').split("~")
+                if len(parts) < 35 or not parts[2]:
+                    continue
+                lp_sym = f"{int(parts[2])}.HK"
+                price = _safe_float(parts[3])
+                if price <= 0:
+                    continue
+                prev_c = _safe_float(parts[4]) or price
+                open_p = _safe_float(parts[5]) or price
+                vol = _safe_float(parts[6])
+                raw_bid = _safe_float(parts[9]) or price
+                raw_ask = _safe_float(parts[19]) or price
+                bid1 = min(raw_bid, raw_ask) if (raw_bid > 0 and raw_ask > 0) else price
+                ask1 = max(raw_bid, raw_ask) if (raw_bid > 0 and raw_ask > 0) else price
+                high_p = _safe_float(parts[33]) or price
+                low_p = _safe_float(parts[34]) or price
+                ts = parts[30].strip()
+                chg_pct = ((price / prev_c - 1.0) * 100.0) if prev_c > 0 else 0.0
+                out[lp_sym] = LiveQuote(
+                    symbol=lp_sym,
+                    name=parts[1].strip() or lp_sym,
+                    market="HK",
+                    currency="HKD",
+                    price=price,
+                    prev_close=prev_c,
+                    open=open_p,
+                    high=high_p,
+                    low=low_p,
+                    volume=vol,
+                    bid1=bid1,
+                    ask1=ask1,
+                    change_pct=round(chg_pct, 2),
+                    timestamp=ts,
+                )
+        except Exception:
+            pass
+        return out
+
     def load_daily_history(
         self,
         spec: AssetSpec,
         start_date: str = "2023-01-01",
         end_date: Optional[str] = None,
         refresh: bool = False,
+        cache_ttl_seconds: int = 1800,
     ) -> pd.DataFrame:
-        """Load forward-adjusted (qfq) daily OHLCV history with local CSV cache."""
+        """Load forward-adjusted (qfq) daily OHLCV history with staleness-aware local CSV cache."""
         csv_path = self.cache_dir / f"{spec.symbol.replace('.', '_')}_daily.csv"
         today_str = end_date or dt.date.today().isoformat()
 
         if csv_path.exists() and not refresh:
             df = pd.read_csv(csv_path, parse_dates=["date"]).set_index("date").sort_index()
             if len(df) > 500:
-                return df.loc[start_date:today_str]
+                last_cached_dt = str(df.index[-1].date())
+                expected_latest_dt = min(today_str, self.latest_completed_trading_date(spec.market))
+                cache_age_sec = max(0.0, time.time() - csv_path.stat().st_mtime)
+                if last_cached_dt >= expected_latest_dt or cache_age_sec < cache_ttl_seconds:
+                    return df.loc[start_date:today_str]
 
         rows: Dict[str, Tuple[float, float, float, float, float]] = {}
         try:
@@ -250,14 +354,109 @@ class MarketDataProvider:
         vol_df = vol_df.fillna(0.0)
         return open_df, high_df, low_df, close_df, vol_df, traded_df
 
+    def load_proxy_daily_history(
+        self,
+        tencent_code: str,
+        lp_symbol: str,
+        start_date: str = "2025-01-01",
+        refresh: bool = False,
+    ) -> pd.DataFrame:
+        """Load daily qfq OHLCV history for an HKEx execution proxy ticker (e.g. `3110.HK` / `hk03110`)."""
+        csv_path = self.cache_dir / f"proxy_{lp_symbol.replace('.', '_')}_daily.csv"
+        today_str = dt.date.today().isoformat()
+        if csv_path.exists() and not refresh:
+            df = pd.read_csv(csv_path, parse_dates=["date"]).set_index("date").sort_index()
+            if len(df) >= 55:
+                last_dt = str(df.index[-1].date())
+                expected_dt = self.latest_completed_trading_date("HK")
+                if last_dt >= expected_dt or (time.time() - csv_path.stat().st_mtime) < 1800:
+                    return df.loc[start_date:today_str]
+
+        rows: Dict[str, Tuple[float, float, float, float, float]] = {}
+        try:
+            url = (
+                f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+                f"?param={tencent_code},day,{start_date},{today_str},640,qfq"
+            )
+            resp = self._session.get(url, timeout=8).json()
+            d = resp.get("data", {}).get(tencent_code, {})
+            bars = d.get("qfqday") or d.get("day") or []
+            for b in bars:
+                if len(b) >= 6:
+                    rows[b[0]] = (float(b[1]), float(b[2]), float(b[3]), float(b[4]), float(b[5]))
+        except Exception:
+            pass
+
+        if not rows:
+            if csv_path.exists():
+                df = pd.read_csv(csv_path, parse_dates=["date"]).set_index("date").sort_index()
+                return df.loc[start_date:today_str]
+            return pd.DataFrame(columns=["open", "close", "high", "low", "volume"])
+
+        records = [
+            {"date": pd.Timestamp(d_s), "open": v[0], "close": v[1], "high": v[2], "low": v[3], "volume": v[4]}
+            for d_s, v in sorted(rows.items())
+        ]
+        df = pd.DataFrame(records).set_index("date").sort_index()
+        df = df[df["close"] > 0]
+        df.to_csv(csv_path)
+        return df.loc[start_date:today_str]
+
     @staticmethod
-    def is_market_open(market: str, now: Optional[dt.datetime] = None) -> bool:
-        """Check whether CN (SSE/SZSE) or HK (HKEx) regular continuous auction is open (Asia/Shanghai)."""
+    def is_trading_day(market: str, d: dt.date) -> bool:
+        """Check whether date `d` is a scheduled exchange trading session (excluding weekends & holidays)."""
+        if d.weekday() >= 5:
+            return False
+        d_str = d.isoformat()
+        holidays = CN_HOLIDAYS if market.upper() == "CN" else HK_HOLIDAYS
+        return d_str not in holidays
+
+    @classmethod
+    def latest_completed_trading_date(cls, market: str, now: Optional[dt.datetime] = None) -> str:
+        """Return ISO date of the most recent completed daily close for `market`."""
         now_dt = now or dt.datetime.now()
-        if now_dt.weekday() >= 5:  # Saturday / Sunday
+        hm = now_dt.hour * 100 + now_dt.minute
+        close_hm = 1510 if market.upper() == "CN" else 1615
+        cur = now_dt.date() if hm >= close_hm else (now_dt.date() - dt.timedelta(days=1))
+        for _ in range(20):
+            if cls.is_trading_day(market, cur):
+                return cur.isoformat()
+            cur -= dt.timedelta(days=1)
+        return cur.isoformat()
+
+    @classmethod
+    def next_trading_day_str(cls, d: dt.date, market: str = "HK") -> str:
+        """Return ISO date of the next valid exchange trading day strictly after `d`."""
+        nxt = d + dt.timedelta(days=1)
+        for _ in range(25):
+            if cls.is_trading_day(market, nxt):
+                return nxt.isoformat()
+            nxt += dt.timedelta(days=1)
+        return nxt.isoformat()
+
+    @classmethod
+    def next_market_open_iso(cls, market: str = "HK", now: Optional[dt.datetime] = None) -> str:
+        """Return ISO timestamp (`YYYY-MM-DDTHH:MM:SS`) of the next continuous trading session start."""
+        now_dt = now or dt.datetime.now()
+        hm = now_dt.hour * 100 + now_dt.minute
+        d = now_dt.date()
+        if cls.is_trading_day(market, d):
+            if hm < 930:
+                return dt.datetime.combine(d, dt.time(9, 30)).isoformat(timespec="seconds")
+            lunch_start = 1130 if market.upper() == "CN" else 1200
+            if lunch_start < hm < 1300:
+                return dt.datetime.combine(d, dt.time(13, 0)).isoformat(timespec="seconds")
+        nxt_d = dt.date.fromisoformat(cls.next_trading_day_str(d, market))
+        return dt.datetime.combine(nxt_d, dt.time(9, 30)).isoformat(timespec="seconds")
+
+    @classmethod
+    def is_market_open(cls, market: str, now: Optional[dt.datetime] = None) -> bool:
+        """Check whether CN (SSE/SZSE) or HK (HKEx) regular continuous auction is open (holiday-aware)."""
+        now_dt = now or dt.datetime.now()
+        if not cls.is_trading_day(market, now_dt.date()):
             return False
         hm = now_dt.hour * 100 + now_dt.minute
-        if market == "CN":
+        if market.upper() == "CN":
             return (930 <= hm <= 1130) or (1300 <= hm <= 1500)
         else:  # HK
             return (930 <= hm <= 1200) or (1300 <= hm <= 1600)
