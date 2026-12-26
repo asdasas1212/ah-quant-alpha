@@ -236,6 +236,8 @@ def api_overview(
 
 @app.get("/api/kline/{symbol}")
 def api_kline(symbol: str, bars: int = Query(120, ge=40, le=360)):
+    import math
+
     canon = _HK_PROXY_TO_CANONICAL.get(symbol, symbol)
     spec = ASSET_BY_SYMBOL.get(canon)
     if not spec:
@@ -248,10 +250,17 @@ def api_kline(symbol: str, bars: int = Query(120, ge=40, le=360)):
     close_s = df["close"]
     high_s = df["high"]
     low_s = df["low"]
+    rets = close_s.pct_change()
+    vol20_s = (rets.rolling(20).std() * math.sqrt(250.0)).clip(lower=0.09)
+    vol60_s = (rets.rolling(60).std() * math.sqrt(250.0)).clip(lower=0.09)
+    mom10_s = close_s.pct_change(10)
+    mom20_s = close_s.pct_change(20)
+    mom60_s = close_s.pct_change(60)
     ma20 = close_s.rolling(20).mean()
     ma50 = close_s.rolling(50).mean()
-    atr14 = calc_atr(df[["high"]], df[["low"]], df[["close"]], 14)["high"]
-    # Recompute exact ATR14 series on single symbol
+    abs_path20 = close_s.diff().abs().rolling(20).sum()
+    eff20_s = ((close_s - close_s.shift(20)).abs() / abs_path20.replace(0.0, float("nan"))).fillna(0.3)
+
     prev_c = close_s.shift(1)
     tr = pd.concat([high_s - low_s, (high_s - prev_c).abs(), (low_s - prev_c).abs()], axis=1).max(axis=1)
     atr14_s = tr.ewm(alpha=1.0 / 14.0, adjust=False).mean()
@@ -260,6 +269,7 @@ def api_kline(symbol: str, bars: int = Query(120, ge=40, le=360)):
     rsi14_s = calc_rsi(df[["close"]], 14)["close"]
 
     tail = df.iloc[-bars:]
+    start_dt_str = str(tail.index[0].date())
     candles = []
     for dt_idx, row in tail.iterrows():
         d_str = str(dt_idx.date())
@@ -278,12 +288,95 @@ def api_kline(symbol: str, bars: int = Query(120, ge=40, le=360)):
             }
         )
 
+    # Collect real strategy BUY/SELL trade execution markers within the visible window
+    # (Skip cash-parking bond buffer 511010.SH micro-sweeps so candlestick pins highlight alpha entries/exits cleanly)
+    marker_by_date: Dict[str, dict] = {}
+    if spec.category != "BOND":
+        wf_orders = LocalPaperBroker(account_id="walkforward_90d").get_orders(limit=300, status="FILLED")
+        if REPORT_FILE.exists():
+            try:
+                rep = json.loads(REPORT_FILE.read_text(encoding="utf-8"))
+                for t in rep.get("alpha_recent_backtest_trades", []):
+                    if t.get("symbol") == canon and t.get("date", "") >= start_dt_str:
+                        marker_by_date[f"{t['date']}_{t['side']}"] = {
+                            "date": t["date"],
+                            "side": t["side"],
+                            "price": round(float(t.get("fill_price", 0.0)), 4),
+                            "qty": int(t.get("qty", 0)),
+                            "source": "策略信号成交",
+                        }
+            except Exception:
+                pass
+        for o in wf_orders:
+            if o.get("symbol") == canon and o.get("trade_date", "") >= start_dt_str:
+                marker_by_date[f"{o['trade_date']}_{o['side']}"] = {
+                    "date": o["trade_date"],
+                    "side": o["side"],
+                    "price": round(float(o.get("fill_price", 0.0)), 4),
+                    "qty": int(o.get("qty", 0)),
+                    "source": "走步模拟盘成交",
+                }
+
+    # Exact Sub-Factor Attribution Breakdown at Latest Close
+    c_last = float(close_s.iloc[-1])
+    m20_last = float(ma20.iloc[-1]) if pd.notna(ma20.iloc[-1]) else c_last
+    m50_last = float(ma50.iloc[-1]) if pd.notna(ma50.iloc[-1]) else c_last
+    r10_last = float(mom10_s.iloc[-1]) if pd.notna(mom10_s.iloc[-1]) else 0.0
+    r20_last = float(mom20_s.iloc[-1]) if pd.notna(mom20_s.iloc[-1]) else 0.0
+    r60_last = float(mom60_s.iloc[-1]) if pd.notna(mom60_s.iloc[-1]) else 0.0
+    v20_last = float(vol20_s.iloc[-1]) if pd.notna(vol20_s.iloc[-1]) else 0.15
+    v60_last = float(vol60_s.iloc[-1]) if pd.notna(vol60_s.iloc[-1]) else 0.15
+    eff_last = float(eff20_s.iloc[-1]) if pd.notna(eff20_s.iloc[-1]) else 0.3
+    rsi_last = float(rsi14_s.iloc[-1]) if pd.notna(rsi14_s.iloc[-1]) else 50.0
+    stop_last = float(chand.iloc[-1]) if pd.notna(chand.iloc[-1]) else c_last * 0.92
+
+    c_mom20 = round(0.45 * (r20_last / max(v20_last, 0.09)), 3)
+    c_mom60 = round(0.35 * (r60_last / max(v60_last, 0.09)), 3)
+    c_mom10 = round(0.20 * (r10_last / max(v20_last, 0.09)), 3)
+    c_eff = round(0.25 * eff_last, 3)
+    c_fric = -0.10 if (spec.market == "HK" and spec.asset_type == "STOCK") else 0.0
+    total_score = round(c_mom20 + c_mom60 + c_mom10 + c_eff + c_fric, 3)
+
+    gate_ma50 = bool(c_last >= m50_last)
+    gate_ma20 = bool(c_last >= m20_last * 0.985)
+    gate_drift = bool((0.6 * r20_last + 0.4 * r60_last) > 0.0)
+    gate_rsi = bool(rsi_last <= 82.0)
+    vol_target_w = min(0.30, 0.25 * min(1.20, 0.18 / max(v20_last, 0.10)))
+    stop_cushion_pct = ((c_last / stop_last) - 1.0) * 100.0 if stop_last > 0 else 0.0
+
+    attribution = {
+        "composite_score": 0.0 if spec.category == "BOND" else total_score,
+        "is_bond_anchor": spec.category == "BOND",
+        "trend_qualified": bool(spec.category != "BOND" and gate_ma50 and gate_ma20 and gate_drift and gate_rsi and total_score > 0.10),
+        "vol20_pct": round(v20_last * 100.0, 1),
+        "rsi14": round(rsi_last, 1),
+        "stop_price": round(stop_last, 4),
+        "stop_cushion_pct": round(stop_cushion_pct, 2),
+        "suggested_weight_pct": round(vol_target_w * 100.0, 1),
+        "components": [
+            {"label": "20日夏普动量 (45%)", "value": c_mom20},
+            {"label": "60日中期趋势 (35%)", "value": c_mom60},
+            {"label": "10日动量脉冲 (20%)", "value": c_mom10},
+            {"label": "路径效率 ER", "value": c_eff},
+            {"label": "印花税摩擦修正", "value": c_fric},
+        ],
+        "gates": [
+            {"label": "中期趋势 Close ≥ MA50", "passed": gate_ma50},
+            {"label": "短期支撑 Close ≥ 0.985·MA20", "passed": gate_ma20},
+            {"label": "复合动量漂移 > 0", "passed": gate_drift},
+            {"label": "防追高过滤 RSI14 ≤ 82", "passed": gate_rsi},
+        ],
+    }
+
     return JSONResponse(
         {
             "requested_symbol": symbol,
             "canonical_symbol": canon,
             "meta": spec.to_dict(),
             "candles": candles,
+            "trade_markers": sorted(marker_by_date.values(), key=lambda x: x["date"]),
+            "attribution": attribution,
+            "universe_nav": [{"symbol": s.symbol, "name": s.name, "market": s.market} for s in UNIVERSE],
         }
     )
 

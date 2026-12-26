@@ -53,6 +53,13 @@ CN_TO_HK_PROXY: Dict[str, HKProxySpec] = {
     "600900.SH": HKProxySpec("3110.HK", "hk03110", "GX恒生股息(红利公用代理)", 50),
 }
 
+# Reverse map from LongPort HKEx symbol to clean Chinese display name
+LP_SYMBOL_CN_NAMES: Dict[str, str] = {v.lp_symbol: v.name.split("(")[0] for v in CN_TO_HK_PROXY.values()}
+for _sym, _spec in ASSET_BY_SYMBOL.items():
+    if _spec.market == "HK":
+        _c, _ = _sym.split(".")
+        LP_SYMBOL_CN_NAMES[f"{int(_c)}.HK"] = _spec.name
+
 ACTIVE_LP_ORDER_STATUSES = {
     "NotReported",
     "ReplacedNotReported",
@@ -270,14 +277,17 @@ class LongPortPaperBroker(BasePaperBroker):
             px = float(o.executed_price or o.price or 0.0)
             notional_cny = round(qty * px * fx_hkdcny, 2)
             sub_at = str(o.submitted_at)[:19] if getattr(o, "submitted_at", None) else dt.datetime.now().isoformat(timespec="seconds")
+            lp_sym_str = str(o.symbol)
+            cn_name = LP_SYMBOL_CN_NAMES.get(lp_sym_str) or str(getattr(o, "stock_name", lp_sym_str))
+            raw_remark = str(getattr(o, "remark", "") or "").strip()
             out.append(
                 {
                     "order_id": str(o.order_id),
                     "account_id": "longport_paper",
                     "trade_date": sub_at[:10],
                     "created_at": sub_at,
-                    "symbol": str(o.symbol),
-                    "name": str(getattr(o, "stock_name", o.symbol)),
+                    "symbol": lp_sym_str,
+                    "name": cn_name,
                     "market": "HK",
                     "currency": str(getattr(o, "currency", "HKD")),
                     "side": side_s,
@@ -292,7 +302,7 @@ class LongPortPaperBroker(BasePaperBroker):
                     "net_cash_delta_cny": -notional_cny if side_s == "BUY" else notional_cny,
                     "status": ui_status,
                     "raw_status": status_raw,
-                    "reason": f"[长桥官方模拟单 #{o.order_id} · {status_raw}] {getattr(o, 'remark', '')}".strip(),
+                    "reason": f"官方单号 #{o.order_id} · {status_raw}" + (f" · {raw_remark}" if raw_remark else ""),
                 }
             )
         return out

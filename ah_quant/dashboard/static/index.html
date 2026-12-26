@@ -10,25 +10,26 @@
       --bg: #090a0d;
       --surface: #101217;
       --surface-2: #161921;
-      --surface-hover: rgba(255, 255, 255, 0.036);
-      --border: rgba(255, 255, 255, 0.07);
-      --border-strong: rgba(255, 255, 255, 0.145);
+      --surface-hover: rgba(255, 255, 255, 0.038);
+      --border: rgba(255, 255, 255, 0.072);
+      --border-strong: rgba(255, 255, 255, 0.15);
       --ink: #f3f4f6;
-      --ink-2: #a8b1c0;
+      --ink-2: #adb6c4;
       --ink-3: #7f8a9c;
       --gold: #e5c07b;
-      --gold-soft: rgba(229, 192, 123, 0.13);
+      --gold-soft: rgba(229, 192, 123, 0.135);
       --up: #ef4444;
-      --up-soft: rgba(239, 68, 68, 0.125);
+      --up-soft: rgba(239, 68, 68, 0.13);
       --down: #10b981;
-      --down-soft: rgba(16, 185, 129, 0.125);
+      --down-soft: rgba(16, 185, 129, 0.13);
       --amber: #eab308;
-      --amber-soft: rgba(234, 179, 8, 0.135);
+      --amber-soft: rgba(234, 179, 8, 0.14);
       --indigo: #818cf8;
       --grid-line: rgba(255, 255, 255, 0.048);
       --zero-line: rgba(255, 255, 255, 0.15);
       --crosshair: rgba(255, 255, 255, 0.28);
       --header-bg: rgba(9, 10, 13, 0.86);
+      --tooltip-bg: rgba(16, 18, 23, 0.92);
       --pill-active: #1d212c;
       --shadow: inset 0 1px 0 rgba(255, 255, 255, 0.038);
     }
@@ -57,6 +58,7 @@
       --zero-line: rgba(15, 23, 42, 0.16);
       --crosshair: rgba(15, 23, 42, 0.28);
       --header-bg: rgba(245, 244, 240, 0.88);
+      --tooltip-bg: rgba(255, 255, 255, 0.95);
       --pill-active: #ffffff;
       --shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
     }
@@ -102,238 +104,122 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 14px;
+      gap: 12px;
     }
 
-    .brand-cluster {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      flex-shrink: 0;
-    }
+    .brand-cluster { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
     .brand-mark {
-      width: 24px;
-      height: 24px;
-      border-radius: 6px;
-      background: var(--surface-2);
-      border: 1px solid var(--border-strong);
-      display: grid;
-      place-items: center;
-      flex-shrink: 0;
+      width: 24px; height: 24px; border-radius: 6px;
+      background: var(--surface-2); border: 1px solid var(--border-strong);
+      display: grid; place-items: center; flex-shrink: 0;
     }
     .brand-mark svg { width: 13px; height: 13px; stroke: var(--gold); }
     .brand-name {
       font-family: var(--font-display);
-      font-weight: 600;
-      font-size: 13.5px;
-      letter-spacing: 0.04em;
-      white-space: nowrap;
+      font-weight: 600; font-size: 13.5px;
+      letter-spacing: 0.04em; white-space: nowrap;
     }
-    .brand-sep {
-      width: 1px;
-      height: 14px;
-      background: var(--border-strong);
-      flex-shrink: 0;
-    }
-    .brand-sub {
-      font-size: 12px;
-      color: var(--ink-3);
-      white-space: nowrap;
-    }
-    @media (max-width: 1360px) {
-      .brand-sep, .brand-sub { display: none; }
-    }
+    .brand-sep { width: 1px; height: 14px; background: var(--border-strong); flex-shrink: 0; }
+    .brand-sub { font-size: 12px; color: var(--ink-3); white-space: nowrap; }
+    @media (max-width: 1400px) { .brand-sep, .brand-sub { display: none; } }
 
     .nav-tabs {
-      display: flex;
-      align-items: center;
-      gap: 3px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      padding: 3px;
-      border-radius: 8px;
-      flex-shrink: 0;
+      display: flex; align-items: center; gap: 3px;
+      background: var(--surface); border: 1px solid var(--border);
+      padding: 3px; border-radius: 8px; flex-shrink: 0;
     }
     .nav-tab {
-      background: transparent;
-      border: 1px solid transparent;
-      color: var(--ink-2);
-      font-size: 12.5px;
-      font-weight: 500;
-      padding: 5px 12px;
-      border-radius: 6px;
-      cursor: pointer;
+      background: transparent; border: 1px solid transparent;
+      color: var(--ink-2); font-size: 12.5px; font-weight: 500;
+      padding: 5px 12px; border-radius: 6px; cursor: pointer;
       transition: color 0.14s, background 0.14s, border-color 0.14s;
       white-space: nowrap;
     }
     .nav-tab:hover { color: var(--ink); }
     .nav-tab.active {
-      background: var(--pill-active);
-      color: var(--ink);
-      border-color: var(--border-strong);
-      box-shadow: var(--shadow);
+      background: var(--pill-active); color: var(--ink);
+      border-color: var(--border-strong); box-shadow: var(--shadow);
     }
 
     .telemetry {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      font-size: 12px;
-      color: var(--ink-2);
-      flex-shrink: 0;
+      display: flex; align-items: center; gap: 11px;
+      font-size: 12px; color: var(--ink-2); flex-shrink: 0;
     }
-    .tele-item {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      white-space: nowrap;
-    }
-    .led {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--ink-3);
-      flex-shrink: 0;
-    }
+    .tele-item { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+    @media (max-width: 1220px) { .hide-compact { display: none; } }
+
+    .led { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-3); flex-shrink: 0; }
     .led.open { background: var(--down); box-shadow: 0 0 8px var(--down); }
     .led.standby { background: var(--gold); }
 
     .icon-btn {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      color: var(--ink-2);
-      height: 29px;
-      padding: 0 10px;
-      border-radius: 6px;
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      font-size: 12px;
-      white-space: nowrap;
-      flex-shrink: 0;
-      cursor: pointer;
-      transition: all 0.14s;
+      background: var(--surface); border: 1px solid var(--border);
+      color: var(--ink-2); height: 29px; padding: 0 10px;
+      border-radius: 6px; display: inline-flex; align-items: center;
+      gap: 5px; font-size: 12px; white-space: nowrap; flex-shrink: 0;
+      cursor: pointer; transition: all 0.14s;
     }
     .icon-btn:hover { color: var(--ink); border-color: var(--border-strong); }
     .icon-btn svg { width: 12.5px; height: 12.5px; flex-shrink: 0; }
+    @keyframes spin360 { to { transform: rotate(360deg); } }
+    .spinning svg { animation: spin360 0.7s linear infinite; }
 
     /* ==================== WORKSPACE SHELL ==================== */
-    .shell {
-      max-width: 1440px;
-      margin: 0 auto;
-      padding: 20px 24px 56px;
-    }
+    .shell { max-width: 1440px; margin: 0 auto; padding: 20px 24px 56px; }
     .view-pane { display: none; }
     .view-pane.active { display: block; animation: fadeIn 0.15s ease-out; }
     @keyframes fadeIn { from { opacity: 0; transform: translateY(2px); } to { opacity: 1; transform: translateY(0); } }
 
     .context-bar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 16px;
+      display: flex; flex-wrap: wrap; align-items: center;
+      justify-content: space-between; gap: 12px; margin-bottom: 16px;
     }
     .seg-control {
-      display: inline-flex;
-      flex-wrap: wrap;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 3px;
-      gap: 3px;
+      display: inline-flex; flex-wrap: wrap; background: var(--surface);
+      border: 1px solid var(--border); border-radius: 8px; padding: 3px; gap: 3px;
     }
     .seg-option {
-      background: transparent;
-      border: 1px solid transparent;
-      color: var(--ink-2);
-      padding: 5px 12px;
-      border-radius: 6px;
-      font-size: 12.5px;
-      font-weight: 500;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-      white-space: nowrap;
-      transition: all 0.14s;
+      background: transparent; border: 1px solid transparent;
+      color: var(--ink-2); padding: 5px 11px; border-radius: 6px;
+      font-size: 12px; font-weight: 500; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 6px;
+      white-space: nowrap; transition: all 0.14s;
     }
     .seg-option:hover { color: var(--ink); }
     .seg-option.active {
-      background: var(--pill-active);
-      color: var(--ink);
-      border-color: var(--border-strong);
-      box-shadow: var(--shadow);
+      background: var(--pill-active); color: var(--ink);
+      border-color: var(--border-strong); box-shadow: var(--shadow);
     }
-    .context-meta {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 11.5px;
-      color: var(--ink-3);
-    }
+    .context-meta { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--ink-3); flex-wrap: wrap; }
     .tag-outline {
-      border: 1px solid var(--border);
-      background: var(--surface);
-      padding: 3px 9px;
-      border-radius: 999px;
-      font-size: 11px;
-      color: var(--ink-2);
-      white-space: nowrap;
+      border: 1px solid var(--border); background: var(--surface);
+      padding: 3px 9px; border-radius: 999px; font-size: 11px;
+      color: var(--ink-2); white-space: nowrap;
     }
 
     /* ==================== UNIFIED METRIC STRIP ==================== */
     .metric-strip {
-      display: grid;
-      grid-template-columns: repeat(5, minmax(0, 1fr));
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      box-shadow: var(--shadow);
-      margin-bottom: 18px;
-      overflow: hidden;
+      display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 10px; box-shadow: var(--shadow);
+      margin-bottom: 18px; overflow: hidden;
     }
-    .metric-cell {
-      padding: 15px 18px;
-      border-right: 1px solid var(--border);
-      min-width: 0;
-    }
+    .metric-cell { padding: 15px 18px; border-right: 1px solid var(--border); min-width: 0; }
     .metric-cell:last-child { border-right: none; }
-    .metric-label {
-      font-size: 11px;
-      letter-spacing: 0.04em;
-      color: var(--ink-3);
-      font-weight: 500;
-    }
+    .metric-label { font-size: 11px; letter-spacing: 0.04em; color: var(--ink-3); font-weight: 500; }
     .metric-value {
-      font-family: var(--font-mono);
-      font-variant-numeric: tabular-nums;
-      font-size: 20px;
-      font-weight: 600;
-      letter-spacing: -0.025em;
-      margin-top: 5px;
-      color: var(--ink);
+      font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+      font-size: 20px; font-weight: 600; letter-spacing: -0.025em;
+      margin-top: 5px; color: var(--ink);
     }
     .metric-foot {
-      font-size: 11.5px;
-      color: var(--ink-3);
-      margin-top: 5px;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      font-size: 11.5px; color: var(--ink-3); margin-top: 5px;
+      display: flex; align-items: center; gap: 6px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     }
     .deploy-bar {
-      height: 4px;
-      width: 100%;
-      background: var(--surface-2);
-      border-radius: 2px;
-      overflow: hidden;
-      display: flex;
-      margin-top: 7px;
+      height: 4px; width: 100%; background: var(--surface-2);
+      border-radius: 2px; overflow: hidden; display: flex; margin-top: 7px;
     }
     .deploy-seg-pos { background: var(--gold); height: 100%; }
     .deploy-seg-ord { background: var(--amber); height: 100%; opacity: 0.65; }
@@ -342,51 +228,32 @@
     .stage-grid {
       display: grid;
       grid-template-columns: minmax(0, 2.2fr) minmax(305px, 1fr);
+      gap: 18px; margin-bottom: 18px;
+    }
+    .kline-split {
+      display: grid;
+      grid-template-columns: minmax(0, 2.35fr) minmax(290px, 1fr);
       gap: 18px;
-      margin-bottom: 18px;
+      align-items: stretch;
     }
     .panel {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      box-shadow: var(--shadow);
-      padding: 18px 20px;
-      margin-bottom: 18px;
-      min-width: 0;
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 10px; box-shadow: var(--shadow);
+      padding: 18px 20px; margin-bottom: 18px; min-width: 0;
     }
     .stage-grid > .panel { margin-bottom: 0; }
 
     .panel-head {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 12px;
+      display: flex; flex-wrap: wrap; align-items: flex-start;
+      justify-content: space-between; gap: 12px; margin-bottom: 12px;
     }
-    .panel-title {
-      font-size: 13.5px;
-      font-weight: 600;
-      letter-spacing: -0.01em;
-      color: var(--ink);
-    }
-    .panel-subtitle {
-      font-size: 12px;
-      color: var(--ink-3);
-      margin-top: 2px;
-    }
+    .panel-title { font-size: 13.5px; font-weight: 600; letter-spacing: -0.01em; color: var(--ink); }
+    .panel-subtitle { font-size: 12px; color: var(--ink-3); margin-top: 2px; }
 
     .chart-readout {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 14px;
-      font-size: 12px;
-      padding: 7px 11px;
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      margin-bottom: 10px;
+      display: flex; flex-wrap: wrap; align-items: center; gap: 13px;
+      font-size: 12px; padding: 7px 11px; background: var(--surface-2);
+      border: 1px solid var(--border); border-radius: 6px; margin-bottom: 10px;
     }
     .readout-kv { display: inline-flex; align-items: center; gap: 5px; }
     .readout-k { color: var(--ink-3); font-size: 11.5px; }
@@ -394,6 +261,62 @@
 
     .canvas-box { position: relative; width: 100%; }
     canvas.retina-canvas { width: 100%; display: block; cursor: crosshair; }
+
+    /* Floating Glassmorphic Cursor Tooltip */
+    .chart-tooltip {
+      position: absolute;
+      pointer-events: none;
+      z-index: 20;
+      background: var(--tooltip-bg);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      padding: 8px 11px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.55;
+      color: var(--ink);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+      display: none;
+      min-width: 168px;
+      white-space: nowrap;
+    }
+
+    /* ==================== FACTOR ATTRIBUTION SIDEBAR ==================== */
+    .attr-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .attr-score-row {
+      display: flex; justify-content: space-between; align-items: baseline;
+      padding-bottom: 10px; border-bottom: 1px solid var(--border);
+    }
+    .factor-bars { display: flex; flex-direction: column; gap: 8px; }
+    .fbar-row { font-size: 11.5px; }
+    .fbar-head { display: flex; justify-content: space-between; margin-bottom: 3px; color: var(--ink-2); }
+    .fbar-track {
+      position: relative; height: 5px; background: var(--border);
+      border-radius: 3px; overflow: hidden;
+    }
+    .fbar-zero {
+      position: absolute; left: 35%; top: 0; bottom: 0;
+      width: 1px; background: var(--border-strong);
+    }
+    .fbar-fill { position: absolute; top: 0; bottom: 0; border-radius: 2px; }
+    .gate-list {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+      padding-top: 10px; border-top: 1px solid var(--border);
+      font-size: 11px;
+    }
+    .gate-item { display: flex; align-items: center; gap: 5px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .gate-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
 
     /* ==================== ALLOCATION DONUT & BARS ==================== */
     .alloc-layout { display: flex; flex-direction: column; gap: 14px; }
@@ -405,57 +328,34 @@
 
     .alloc-list { display: flex; flex-direction: column; gap: 8px; }
     .alloc-item {
-      padding: 8px 10px;
-      border-radius: 7px;
-      background: var(--surface-2);
-      border: 1px solid transparent;
-      cursor: pointer;
-      transition: border-color 0.14s;
+      padding: 8px 10px; border-radius: 7px;
+      background: var(--surface-2); border: 1px solid transparent;
+      cursor: pointer; transition: border-color 0.14s;
     }
     .alloc-item:hover, .alloc-item.selected { border-color: var(--gold); }
-    .alloc-top {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      font-size: 12px;
-      margin-bottom: 5px;
-      gap: 6px;
-    }
+    .alloc-top { display: flex; justify-content: space-between; align-items: center; font-size: 12px; margin-bottom: 5px; gap: 6px; }
     .alloc-bar-track { height: 3px; background: var(--border); border-radius: 2px; overflow: hidden; }
     .alloc-bar-fill { height: 100%; border-radius: 2px; }
 
     /* ==================== COMPACT ZERO-OVERFLOW TABLES ==================== */
     .table-scroll { overflow-x: auto; }
-    table.quant-table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 12px;
-    }
+    table.quant-table { width: 100%; border-collapse: collapse; font-size: 12px; }
     .quant-table th {
-      font-size: 11px;
-      font-weight: 500;
-      letter-spacing: 0.02em;
-      color: var(--ink-3);
-      padding: 8px 8px;
+      font-size: 11px; font-weight: 500; letter-spacing: 0.02em;
+      color: var(--ink-3); padding: 8px 8px;
       border-bottom: 1px solid var(--border-strong);
-      text-align: left;
-      white-space: nowrap;
+      text-align: left; white-space: nowrap;
     }
     .quant-table td {
-      padding: 9px 8px;
-      border-bottom: 1px solid var(--border);
-      color: var(--ink);
-      white-space: nowrap;
-      vertical-align: middle;
+      padding: 9px 8px; border-bottom: 1px solid var(--border);
+      color: var(--ink); white-space: nowrap; vertical-align: middle;
     }
     .quant-table tbody tr { transition: background 0.1s; }
     .quant-table tbody tr.clickable { cursor: pointer; }
     .quant-table tbody tr:hover td { background: var(--surface-hover); }
     .quant-table tbody tr.row-highlight td { background: var(--gold-soft); }
     .quant-table th.num, .quant-table td.num {
-      text-align: right;
-      font-family: var(--font-mono);
-      font-variant-numeric: tabular-nums;
+      text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums;
     }
 
     .sym-cell { display: inline-flex; align-items: baseline; gap: 7px; }
@@ -469,64 +369,54 @@
     .ink2 { color: var(--ink-2) !important; }
 
     .chip {
-      display: inline-flex;
-      align-items: center;
-      padding: 2px 7px;
-      border-radius: 4px;
-      font-size: 11px;
-      font-weight: 500;
-      font-family: var(--font-mono);
-      letter-spacing: 0.01em;
-      white-space: nowrap;
-      flex-shrink: 0;
+      display: inline-flex; align-items: center; padding: 2px 7px;
+      border-radius: 4px; font-size: 11px; font-weight: 500;
+      font-family: var(--font-mono); letter-spacing: 0.01em;
+      white-space: nowrap; flex-shrink: 0;
     }
     .chip-up { background: var(--up-soft); color: var(--up); }
     .chip-down { background: var(--down-soft); color: var(--down); }
     .chip-amber { background: var(--amber-soft); color: var(--amber); }
     .chip-gold { background: var(--gold-soft); color: var(--gold); }
     .chip-neutral { background: var(--surface-2); color: var(--ink-2); border: 1px solid var(--border); }
+    .oid-copy { cursor: copy; transition: border-color 0.14s; }
+    .oid-copy:hover { border-color: var(--gold); color: var(--gold); }
 
     .btn-primary {
-      background: var(--ink);
-      color: var(--bg);
-      border: 1px solid var(--ink);
-      height: 29px;
-      padding: 0 13px;
-      border-radius: 6px;
-      font-size: 12px;
-      font-weight: 600;
-      white-space: nowrap;
-      cursor: pointer;
-      transition: opacity 0.14s;
+      background: var(--ink); color: var(--bg); border: 1px solid var(--ink);
+      height: 29px; padding: 0 13px; border-radius: 6px;
+      font-size: 12px; font-weight: 600; white-space: nowrap;
+      cursor: pointer; transition: opacity 0.14s;
     }
     .btn-primary:hover { opacity: 0.88; }
 
-    .two-col {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 18px;
-    }
+    .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
 
     .gateway-card {
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 16px 18px;
+      background: var(--surface-2); border: 1px solid var(--border);
+      border-radius: 8px; padding: 16px 18px;
     }
     .gateway-list {
-      list-style: none;
-      margin-top: 10px;
-      font-size: 12px;
-      color: var(--ink-2);
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
+      list-style: none; margin-top: 10px; font-size: 12px;
+      color: var(--ink-2); display: flex; flex-direction: column; gap: 6px;
     }
 
-    @media (max-width: 1080px) {
+    /* Toast Notification */
+    .toast {
+      position: fixed; right: 24px; bottom: 24px; z-index: 90;
+      background: var(--tooltip-bg); backdrop-filter: blur(12px);
+      border: 1px solid var(--border-strong); border-radius: 8px;
+      padding: 10px 15px; font-size: 12px; color: var(--ink);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+      opacity: 0; transform: translateY(8px);
+      pointer-events: none; transition: opacity 0.18s, transform 0.18s;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    @media (max-width: 1120px) {
       .metric-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .metric-cell { border-bottom: 1px solid var(--border); }
-      .stage-grid, .two-col { grid-template-columns: 1fr; }
+      .stage-grid, .kline-split, .two-col { grid-template-columns: 1fr; }
       .topbar { height: auto; padding: 10px 16px; flex-wrap: wrap; }
       .shell { padding: 16px 16px 44px; }
     }
@@ -557,8 +447,9 @@
     <div class="telemetry">
       <span class="tele-item"><span id="led-cn" class="led standby"></span><span id="lbl-cn">沪深 休市</span></span>
       <span class="tele-item"><span id="led-hk" class="led standby"></span><span id="lbl-hk">港股 休市</span></span>
+      <span class="tele-item hide-compact mono muted" id="lbl-countdown">--</span>
       <span class="tele-item">HKD/CNY <strong id="lbl-fx" class="mono" style="color:var(--ink)">0.8520</strong></span>
-      <button class="icon-btn" onclick="triggerSync()" title="同步最新实时行情与券商状态">
+      <button class="icon-btn" id="btn-sync" onclick="triggerSync()" title="同步最新实时行情与长桥官方模拟盘">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
           <path d="M3 3v5h5"></path>
@@ -567,7 +458,7 @@
         </svg>
         <span>同步</span>
       </button>
-      <button class="icon-btn" onclick="toggleTheme()" id="btn-theme" title="切换深色碳黑 / 浅色纸本主题">
+      <button class="icon-btn" onclick="toggleTheme()" id="btn-theme" title="切换曜石碳黑 / 瑞士纸本主题">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="12" r="4"></circle>
           <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
@@ -623,6 +514,7 @@
           </div>
           <div class="canvas-box">
             <canvas id="canvas-desk-nav" class="retina-canvas" style="height:315px"></canvas>
+            <div id="tip-desk-nav" class="chart-tooltip"></div>
           </div>
         </div>
 
@@ -630,35 +522,78 @@
           <div class="panel-head">
             <div>
               <div class="panel-title">目标资产配置结构</div>
-              <div class="panel-subtitle">点击任意标的检视下方日K线与ATR止损结构</div>
+              <div class="panel-subtitle">点击任意标的联动检视K线买卖点与因子拆解</div>
             </div>
           </div>
           <div class="alloc-layout" id="alloc-container"></div>
         </div>
       </div>
 
-      <!-- Interactive Technical Structure & Candlestick Inspector -->
+      <!-- Master-Detail Technical Candlestick (with B/S Pins) + Factor Attribution Split -->
       <div class="panel" id="kline-panel">
         <div class="panel-head">
           <div>
-            <div class="panel-title" id="kline-title">标的日K线与多因子风控结构检视</div>
-            <div class="panel-subtitle">空心阳线 / 实心阴线 (红涨绿跌) · 金线 MA20 · 紫线 MA50 · 虚线 ATR-14 吊灯移动止损位</div>
+            <div class="panel-title" id="kline-title">标的日K线、策略买卖点打点与多因子归因检视</div>
+            <div class="panel-subtitle">空心阳线 / 实心阴线 · 金线 MA20 · 紫线 MA50 · 虚线 ATR-14 吊灯止损 · B/S 标记为策略真实历史调仓点 (支持键盘 ←/→ 切股)</div>
           </div>
-          <div class="context-meta mono" id="kline-badge-meta"></div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <div class="seg-control" id="kline-bars-ctrl">
+              <button class="seg-option" onclick="setKlineBars(60, this)">60D</button>
+              <button class="seg-option active" onclick="setKlineBars(120, this)">120D</button>
+              <button class="seg-option" onclick="setKlineBars(250, this)">1Y</button>
+            </div>
+            <button class="icon-btn" onclick="stepAsset(-1)" title="上一只标的 (←)">‹</button>
+            <button class="icon-btn" onclick="stepAsset(1)" title="下一只标的 (→)">›</button>
+          </div>
         </div>
-        <div class="chart-readout mono" id="kline-readout">
-          <span class="readout-kv"><span class="readout-k">日期</span><strong id="kr-date">--</strong></span>
-          <span class="readout-kv"><span class="readout-k">开</span><span id="kr-o">--</span></span>
-          <span class="readout-kv"><span class="readout-k">高</span><span id="kr-h">--</span></span>
-          <span class="readout-kv"><span class="readout-k">低</span><span id="kr-l">--</span></span>
-          <span class="readout-kv"><span class="readout-k">收</span><strong id="kr-c">--</strong></span>
-          <span class="readout-kv"><span class="swatch" style="background:var(--gold)"></span><span class="readout-k">MA20</span><span id="kr-ma20">--</span></span>
-          <span class="readout-kv"><span class="swatch" style="background:var(--indigo)"></span><span class="readout-k">MA50</span><span id="kr-ma50">--</span></span>
-          <span class="readout-kv"><span class="swatch" style="background:var(--up)"></span><span class="readout-k">实时吊灯止损</span><span id="kr-stop">--</span></span>
-          <span class="readout-kv"><span class="readout-k">RSI14</span><span id="kr-rsi">--</span></span>
+
+        <div class="kline-split">
+          <div>
+            <div class="chart-readout mono" id="kline-readout">
+              <span class="readout-kv"><span class="readout-k">日期</span><strong id="kr-date">--</strong></span>
+              <span class="readout-kv"><span class="readout-k">开</span><span id="kr-o">--</span></span>
+              <span class="readout-kv"><span class="readout-k">高</span><span id="kr-h">--</span></span>
+              <span class="readout-kv"><span class="readout-k">低</span><span id="kr-l">--</span></span>
+              <span class="readout-kv"><span class="readout-k">收</span><strong id="kr-c">--</strong></span>
+              <span class="readout-kv"><span class="swatch" style="background:var(--gold)"></span><span class="readout-k">MA20</span><span id="kr-ma20">--</span></span>
+              <span class="readout-kv"><span class="swatch" style="background:var(--indigo)"></span><span class="readout-k">MA50</span><span id="kr-ma50">--</span></span>
+              <span class="readout-kv"><span class="swatch" style="background:var(--up)"></span><span class="readout-k">止损线</span><span id="kr-stop">--</span></span>
+            </div>
+            <div class="canvas-box">
+              <canvas id="canvas-kline" class="retina-canvas" style="height:295px"></canvas>
+              <div id="tip-kline" class="chart-tooltip"></div>
+            </div>
+          </div>
+
+          <div class="attr-card" id="factor-attr-box"></div>
         </div>
-        <div class="canvas-box">
-          <canvas id="canvas-kline" class="retina-canvas" style="height:290px"></canvas>
+      </div>
+
+      <!-- Order Blotter (Placed before empty holdings when pre-inception so live LongPort orders shine) -->
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">委托指令与成交流水簿 (Execution Blotter)</div>
+            <div class="panel-subtitle">点击单号标签可一键复制 19 位长桥官方模拟单号 · 点击行可联动查看该标的K线结构</div>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="quant-table">
+            <thead>
+              <tr>
+                <th>状态</th>
+                <th>日期</th>
+                <th>证券标的</th>
+                <th>方向</th>
+                <th class="num">委托股数</th>
+                <th class="num">委托/成交价</th>
+                <th class="num">总摩擦(CNY)</th>
+                <th class="num">净资金变动(CNY)</th>
+                <th>官方单号与策略归因</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-orders"></tbody>
+          </table>
         </div>
       </div>
 
@@ -691,34 +626,6 @@
           </table>
         </div>
       </div>
-
-      <!-- Order Blotter -->
-      <div class="panel">
-        <div class="panel-head">
-          <div>
-            <div class="panel-title">委托指令与成交流水簿 (Execution Blotter)</div>
-            <div class="panel-subtitle">包含长桥官方模拟盘已提交待报单 (NotReported) 及历史逐笔税费明细</div>
-          </div>
-        </div>
-        <div class="table-scroll">
-          <table class="quant-table">
-            <thead>
-              <tr>
-                <th>状态</th>
-                <th>日期</th>
-                <th>证券标的</th>
-                <th>方向</th>
-                <th class="num">委托股数</th>
-                <th class="num">委托/成交价</th>
-                <th class="num">总摩擦(CNY)</th>
-                <th class="num">净资金变动(CNY)</th>
-                <th>官方单号与策略归因</th>
-              </tr>
-            </thead>
-            <tbody id="tbody-orders"></tbody>
-          </table>
-        </div>
-      </div>
     </section>
 
     <!-- ==================== VIEW 2: 3-YEAR EMPIRICAL RESEARCH ==================== -->
@@ -732,7 +639,35 @@
         </div>
         <div class="chart-readout mono" id="research-readout"></div>
         <div class="canvas-box">
-          <canvas id="canvas-research" class="retina-canvas" style="height:365px"></canvas>
+          <canvas id="canvas-research" class="retina-canvas" style="height:360px"></canvas>
+          <div id="tip-research" class="chart-tooltip"></div>
+        </div>
+      </div>
+
+      <!-- Risk-Return Efficient Frontier Scatter + 3-Year Regime Bar Comparison -->
+      <div class="two-col" style="margin-bottom:18px">
+        <div class="panel" style="margin-bottom:0">
+          <div class="panel-head">
+            <div>
+              <div class="panel-title">风险收益有效前沿分布 (年化 CAGR vs 最大水下回撤)</div>
+              <div class="panel-subtitle">左上象限代表「高收益 · 低回撤」最优夏普统治区 · 圆点半径映射夏普比率</div>
+            </div>
+          </div>
+          <div class="canvas-box">
+            <canvas id="canvas-frontier" class="retina-canvas" style="height:245px"></canvas>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-bottom:0">
+          <div class="panel-head">
+            <div>
+              <div class="panel-title">三大市场周期年度收益拆解 (2024复苏 · 2025结构牛 · 2026熊市)</div>
+              <div class="panel-subtitle">对比主策略、A+H宽基基准与纯截面动量在牛熊切换中的非对称表现</div>
+            </div>
+          </div>
+          <div class="canvas-box">
+            <canvas id="canvas-regimes" class="retina-canvas" style="height:245px"></canvas>
+          </div>
         </div>
       </div>
 
@@ -798,7 +733,7 @@
         <div class="panel-head">
           <div>
             <div class="panel-title">A+H 跨市场 22 只核心资产多因子实时评分横截面</div>
-            <div class="panel-subtitle" id="screener-subtitle">点击任意一行可跳转检视该标的日K线与吊灯止损位</div>
+            <div class="panel-subtitle" id="screener-subtitle">点击任意一行可跳转检视该标的日K线买卖点与五维因子拆解</div>
           </div>
         </div>
         <div class="table-scroll">
@@ -850,13 +785,10 @@
             <div class="panel-subtitle">按因果时序逐日计算收盘信号并于次日开盘整手撮合</div>
           </div>
         </div>
-        <div class="chart-readout mono" id="replay-readout">
-          <span class="readout-kv"><span class="swatch" style="background:var(--gold)"></span><span class="readout-k">沙盒累计净收益</span></span>
-          <span class="readout-kv"><span class="swatch" style="background:#64748b"></span><span class="readout-k">50%沪深300+50%恒指基准</span></span>
-          <span class="readout-kv"><span class="swatch" style="background:var(--down)"></span><span class="readout-k">水下回撤子图</span></span>
-        </div>
+        <div class="chart-readout mono" id="replay-readout"></div>
         <div class="canvas-box">
           <canvas id="canvas-replay" class="retina-canvas" style="height:280px"></canvas>
+          <div id="tip-replay" class="chart-tooltip"></div>
         </div>
       </div>
 
@@ -893,23 +825,73 @@
     </section>
   </main>
 
+  <div id="toast" class="toast mono"></div>
+
   <script>
-    /* ==================== STATE & THEME ==================== */
+    /* ==================== STATE & UTILITIES ==================== */
     let currentAccount = 'longport_paper';
     let currentView = 'desk';
     let navRangeDays = 0;
+    let klineBars = 120;
     let cachedOverview = null;
     let cachedResearch = null;
     let cachedKline = null;
     let cachedReplay = null;
-    let selectedSymbol = '3968.HK';
+    let universeList = [];
+    let selectedSymbol = '600036.SH';
     let autoPlayTimer = null;
+    let toastTimer = null;
 
     const ALLOC_COLORS = ['#e5c07b', '#818cf8', '#38bdf8', '#34d399', '#64748b'];
 
     function cssVar(name) {
       return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
     }
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove('show'), 2400);
+    }
+
+    function copyText(txt, label) {
+      if (navigator.clipboard) navigator.clipboard.writeText(txt);
+      showToast(`已复制 ${label || txt}`);
+    }
+
+    function updateSessionCountdown() {
+      const now = new Date();
+      const day = now.getDay();
+      const hm = now.getHours() * 60 + now.getMinutes();
+      const isWeekday = day >= 1 && day <= 5;
+      const isOpen = isWeekday && ((hm >= 570 && hm <= 720) || (hm >= 780 && hm <= 960));
+      const el = document.getElementById('lbl-countdown');
+      if (!el) return;
+      if (isOpen) {
+        el.textContent = '连续竞价中';
+        el.style.color = 'var(--down)';
+        return;
+      }
+      const next = new Date(now);
+      if (isWeekday && hm < 570) {
+        next.setHours(9, 30, 0, 0);
+      } else {
+        let add = 1;
+        if (day === 5) add = 3;
+        else if (day === 6) add = 2;
+        next.setDate(now.getDate() + add);
+        next.setHours(9, 30, 0, 0);
+      }
+      const diffMin = Math.max(1, Math.floor((next - now) / 60000));
+      const h = Math.floor(diffMin / 60);
+      const m = diffMin % 60;
+      el.textContent = `距开盘 ${h}h ${String(m).padStart(2, '0')}m`;
+      el.style.color = '';
+    }
+    setInterval(updateSessionCountdown, 30000);
+    updateSessionCountdown();
 
     function toggleTheme() {
       const root = document.documentElement;
@@ -944,6 +926,11 @@
       document.querySelectorAll('.nav-tab').forEach(b => b.classList.remove('active'));
       document.getElementById('view-' + view).classList.add('active');
       if (btn) btn.classList.add('active');
+      else {
+        const idxMap = { desk: 0, research: 1, screener: 2, replay: 3 };
+        const tabs = document.querySelectorAll('.nav-tab');
+        if (tabs[idxMap[view]]) tabs[idxMap[view]].classList.add('active');
+      }
       requestAnimationFrame(() => {
         if (view === 'desk') redrawAllCanvases();
         if (view === 'research') loadResearch();
@@ -955,6 +942,17 @@
         }
       });
     }
+
+    // Keyboard shortcuts: 1-4 switch views, ArrowLeft/ArrowRight cycle assets on Desk
+    window.addEventListener('keydown', (e) => {
+      if (e.target && ['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
+      if (e.key === '1') switchView('desk');
+      else if (e.key === '2') switchView('research');
+      else if (e.key === '3') switchView('screener');
+      else if (e.key === '4') switchView('replay');
+      else if (currentView === 'desk' && e.key === 'ArrowLeft') stepAsset(-1);
+      else if (currentView === 'desk' && e.key === 'ArrowRight') stepAsset(1);
+    });
 
     function selectAccount(accId) {
       currentAccount = accId;
@@ -971,9 +969,31 @@
       renderDeskNavChart();
     }
 
+    function setKlineBars(bars, btn) {
+      klineBars = bars;
+      document.querySelectorAll('#kline-bars-ctrl .seg-option').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      loadKline(selectedSymbol, selectedSymbol);
+    }
+
+    function stepAsset(delta) {
+      if (!universeList.length) return;
+      const idx = universeList.findIndex(u => u.symbol === selectedSymbol);
+      const nextIdx = (idx + delta + universeList.length) % universeList.length;
+      loadKline(universeList[nextIdx].symbol, universeList[nextIdx].symbol);
+    }
+
     async function triggerSync() {
-      await fetch('/api/sync', { method: 'POST' });
-      await loadOverview();
+      const btn = document.getElementById('btn-sync');
+      btn.classList.add('spinning');
+      try {
+        await fetch('/api/sync', { method: 'POST' });
+        await loadOverview();
+        const nowStr = new Date().toTimeString().slice(0, 8);
+        showToast(`已同步最新实时行情与券商委托 · ${nowStr}`);
+      } finally {
+        btn.classList.remove('spinning');
+      }
     }
 
     /* ==================== DATA LOADING: DESK ==================== */
@@ -1049,8 +1069,8 @@
 
       renderDeskNavChart();
       renderAllocationCard(data.allocation || []);
-      renderPositionsTable(data.positions || []);
       renderOrdersTable(data.orders || []);
+      renderPositionsTable(data.positions || []);
 
       const nonCash = (data.allocation || []).find(a => a.symbol !== 'CASH');
       const firstSym = (nonCash && nonCash.chart_symbol) || '600036.SH';
@@ -1118,17 +1138,15 @@
       if (!positions.length) {
         tbody.innerHTML = `
           <tr>
-            <td colspan="11" style="padding:22px;text-align:center;color:var(--ink-3)">
-              当前账户处于开盘前待建仓状态（可用资金已锁定于下方 4 笔开盘委托单）；切换顶部「近90交易日走步验证账本」可检视连续持仓头寸与浮盈。
+            <td colspan="11" style="padding:20px;text-align:center;color:var(--ink-3)">
+              当前专户处于开盘前预埋挂单状态（上方 4 笔官方待报单将于下个交易日 09:30 开盘自动撮合转为持仓头寸）；切换顶部「近90交易日走步验证账本」可检视连续持仓头寸与浮盈。
             </td>
           </tr>`;
         return;
       }
       tbody.innerHTML = positions.map(p => `
         <tr class="clickable" onclick="loadKline('${p.symbol}', '${p.symbol}')">
-          <td>
-            <div class="sym-cell"><strong class="mono">${p.symbol}</strong><span class="ink2">${p.name}</span></div>
-          </td>
+          <td><div class="sym-cell"><strong class="mono">${p.symbol}</strong><span class="ink2">${p.name}</span></div></td>
           <td><span class="chip chip-neutral">${p.market} · ${p.currency}</span></td>
           <td class="num">${p.total_qty.toLocaleString()}</td>
           <td class="num">${p.sellable_qty.toLocaleString()} / ${p.t1_frozen_qty > 0 ? '<span class="gold">冻' + p.t1_frozen_qty + '</span>' : '<span class="muted">0</span>'}</td>
@@ -1143,11 +1161,16 @@
       `).join('');
     }
 
-    function formatOrderReason(o) {
-      let r = String(o.reason || '');
-      // Condense 19-digit LongPort order ID cleanly while preserving full ID on hover title
-      r = r.replace(/#(\d{4})\d{11}(\d{4})/g, '#$1…$2');
-      return r;
+    function renderOrderAttributionCell(o) {
+      const r = String(o.reason || '');
+      const m = r.match(/#(\d{15,22})/);
+      if (m) {
+        const fullId = m[1];
+        const shortId = `#${fullId.slice(0, 4)}…${fullId.slice(-4)}`;
+        const cleanRest = r.replace(`官方单号 #${fullId}`, '').replace(/^\s*·\s*/, '');
+        return `<span class="chip chip-neutral oid-copy" onclick="event.stopPropagation();copyText('${fullId}','官方单号 #${fullId}')" title="点击复制完整单号 ${fullId}">${shortId}</span> <span class="ink2" style="margin-left:5px">${cleanRest}</span>`;
+      }
+      return `<span class="ink2" title="${r}">${r}</span>`;
     }
 
     function renderOrdersTable(orders) {
@@ -1180,38 +1203,101 @@
             <td class="num">${pxVal > 0 ? curPrefix + pxVal.toFixed(3) : '--'}</td>
             <td class="num ink2">${fmtMoney(o.total_fee_cny)}</td>
             <td class="num ${pnlClass(o.net_cash_delta_cny)}">${fmtSignedMoney(o.net_cash_delta_cny)}</td>
-            <td class="ink2" style="max-width:320px;overflow:hidden;text-overflow:ellipsis" title="${o.reason}">${formatOrderReason(o)}</td>
+            <td style="max-width:330px;overflow:hidden;text-overflow:ellipsis">${renderOrderAttributionCell(o)}</td>
           </tr>
         `;
       }).join('');
     }
 
-    /* ==================== K-LINE INSPECTOR ==================== */
+    /* ==================== K-LINE + B/S PINS + FACTOR DECOMPOSITION ==================== */
     async function loadKline(symbol, displayLabel) {
       if (symbol === 'CASH') symbol = '511010.SH';
-      selectedSymbol = symbol;
-      document.querySelectorAll('.alloc-item').forEach(el => {
-        el.classList.toggle('selected', el.getAttribute('data-sym') === symbol && el.textContent.indexOf('CASH') === -1);
-      });
       try {
-        const res = await fetch('/api/kline/' + encodeURIComponent(symbol) + '?bars=110');
+        const res = await fetch('/api/kline/' + encodeURIComponent(symbol) + '?bars=' + klineBars);
         if (!res.ok) return;
         cachedKline = await res.json();
+        selectedSymbol = cachedKline.canonical_symbol;
+        if (cachedKline.universe_nav && cachedKline.universe_nav.length) {
+          universeList = cachedKline.universe_nav;
+        }
+
+        document.querySelectorAll('.alloc-item').forEach(el => {
+          el.classList.toggle('selected', el.getAttribute('data-sym') === selectedSymbol && el.textContent.indexOf('CASH') === -1);
+        });
+
         const m = cachedKline.meta;
         const proxyNote = (displayLabel && displayLabel !== cachedKline.canonical_symbol && displayLabel !== 'CASH')
           ? ` (官方模拟盘映射: ${displayLabel})`
           : '';
+        const pinCnt = (cachedKline.trade_markers || []).length;
         document.getElementById('kline-title').textContent =
-          `${m.symbol} ${m.name}${proxyNote} · 近 ${cachedKline.candles.length} 交易日量价与吊灯止损结构`;
-        document.getElementById('kline-badge-meta').innerHTML =
-          `<span class="tag-outline">${m.market} · ${m.asset_type}</span><span class="tag-outline">${m.category}</span><span class="tag-outline">整手 ${m.lot_size} 股</span>`;
-        drawCandlestickChart('canvas-kline', cachedKline.candles);
+          `${m.symbol} ${m.name}${proxyNote} · 近 ${cachedKline.candles.length} 日量价与吊灯止损` + (pinCnt ? ` (${pinCnt} 处历史调仓打点)` : '');
+
+        renderFactorAttribution(cachedKline.attribution, m);
+        drawCandlestickChart('canvas-kline', cachedKline.candles, cachedKline.trade_markers || []);
       } catch (e) {
         console.error(e);
       }
     }
 
-    /* ==================== VIEW 2: RESEARCH ==================== */
+    function renderFactorAttribution(attr, meta) {
+      const box = document.getElementById('factor-attr-box');
+      if (!attr || !box) return;
+
+      let badgeHtml = `<span class="chip chip-neutral">观望回避</span>`;
+      if (attr.is_bond_anchor) badgeHtml = `<span class="chip chip-gold">国债防御锚</span>`;
+      else if (attr.trend_qualified) badgeHtml = `<span class="chip chip-up">趋势门控通过</span>`;
+
+      const barsHtml = (attr.components || []).map(c => {
+        const v = Number(c.value || 0);
+        // Zero anchor at 35% of track; range roughly [-0.6, +1.1]
+        const pct = Math.min(62, Math.abs(v) * 48);
+        const left = v >= 0 ? 35 : Math.max(2, 35 - pct);
+        const width = v >= 0 ? pct : (35 - left);
+        const col = v >= 0 ? 'var(--gold)' : 'var(--down)';
+        return `
+          <div class="fbar-row">
+            <div class="fbar-head">
+              <span>${c.label}</span>
+              <span class="mono ${v > 0.001 ? 'gold' : (v < -0.001 ? 'down' : 'muted')}">${v >= 0 ? '+' : ''}${v.toFixed(3)}</span>
+            </div>
+            <div class="fbar-track">
+              <div class="fbar-zero"></div>
+              <div class="fbar-fill" style="left:${left}%;width:${Math.max(1.5, width)}%;background:${col}"></div>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      const gatesHtml = (attr.gates || []).map(g => `
+        <div class="gate-item" title="${g.label}">
+          <span class="gate-dot" style="background:${g.passed ? 'var(--down)' : 'var(--up)'}"></span>
+          <span>${g.label}</span>
+        </div>
+      `).join('');
+
+      box.innerHTML = `
+        <div>
+          <div class="attr-score-row">
+            <div>
+              <div class="metric-label">五维综合 Alpha 评分</div>
+              <div class="mono" style="font-size:22px;font-weight:600;margin-top:3px">${attr.is_bond_anchor ? 'ANCHOR' : (attr.composite_score >= 0 ? '+' : '') + attr.composite_score.toFixed(3)}</div>
+            </div>
+            ${badgeHtml}
+          </div>
+          <div class="factor-bars" style="margin-top:11px">${barsHtml}</div>
+        </div>
+        <div>
+          <div class="gate-list">${gatesHtml}</div>
+          <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--ink-3);margin-top:10px;padding-top:8px;border-top:1px solid var(--border)">
+            <span>止损安全垫 <strong class="mono ${attr.stop_cushion_pct >= 0 ? 'ink2' : 'down'}">${fmtPct(attr.stop_cushion_pct)}</strong></span>
+            <span>波动率建议仓位 <strong class="mono gold">${attr.suggested_weight_pct}%</strong></span>
+          </div>
+        </div>
+      `;
+    }
+
+    /* ==================== VIEW 2: RESEARCH & EFFICIENT FRONTIER ==================== */
     const SHORT_STRAT_NAMES = {
       'AH_Structural_Alpha': ['A+H结构化多因子 (主策略)', '趋势过滤 + 18%波动率目标 + ATR吊灯止损'],
       'Benchmark_50CN_50HK': ['50%沪深300 + 50%盈富基金', 'A+H 双市场被动宽基基准'],
@@ -1251,8 +1337,11 @@
         data.dates,
         series,
         data.alpha_drawdown_pct || [],
-        { oosIdx, readoutId: 'research-readout' }
+        { oosIdx, readoutId: 'research-readout', tooltipId: 'tip-research' }
       );
+
+      drawEfficientFrontier('canvas-frontier', data.strategies, palette);
+      drawRegimeBars('canvas-regimes', data.strategies, palette);
 
       document.getElementById('tbody-research').innerHTML = data.strategies.map(st => {
         const f = st.full_3yr;
@@ -1308,6 +1397,188 @@
       }).join('');
     }
 
+    function drawEfficientFrontier(canvasId, strategies, palette) {
+      const canvas = document.getElementById(canvasId);
+      if (!canvas || !strategies) return;
+
+      function paint() {
+        const { ctx, W, H } = setupRetinaCanvas(canvas);
+        ctx.clearRect(0, 0, W, H);
+        const pad = { left: 52, right: 26, top: 18, bottom: 32 };
+        const plotW = W - pad.left - pad.right;
+        const plotH = H - pad.top - pad.bottom;
+
+        const rawDDs = strategies.map(st => Math.abs(Number(st.full_3yr.max_drawdown_pct)));
+        const rawCAGRs = strategies.map(st => Number(st.full_3yr.cagr_pct));
+        const minX = 6, maxX = Math.max(36, ...rawDDs) + 3;
+        const minY = Math.min(-4, ...rawCAGRs) - 3;
+        const maxY = Math.max(35, ...rawCAGRs) + 4;
+        const xOf = v => pad.left + ((v - minX) / (maxX - minX)) * plotW;
+        const yOf = v => pad.top + plotH - ((v - minY) / (maxY - minY)) * plotH;
+
+        ctx.font = '10.5px "JetBrains Mono", "SF Mono", monospace';
+        ctx.strokeStyle = cssVar('--grid-line');
+        ctx.fillStyle = cssVar('--ink-3');
+        for (let g = 0; g <= 4; g++) {
+          const yv = minY + (g / 4) * (maxY - minY);
+          const y = Math.round(yOf(yv)) + 0.5;
+          ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(W - pad.right, y); ctx.stroke();
+          ctx.textAlign = 'right';
+          ctx.fillText(fmtAxisPct(yv), pad.left - 7, y + 3.5);
+        }
+        for (let g = 0; g <= 4; g++) {
+          const xv = minX + (g / 4) * (maxX - minX);
+          const x = Math.round(xOf(xv)) + 0.5;
+          ctx.beginPath(); ctx.moveTo(x, pad.top); ctx.lineTo(x, H - pad.bottom); ctx.stroke();
+          ctx.textAlign = 'center';
+          ctx.fillText('-' + xv.toFixed(0) + '%', x, H - 10);
+        }
+        ctx.textAlign = 'right';
+        ctx.fillText('最大回撤 →', W - pad.right, H - 10);
+
+        // Sweet-spot optimal quadrant highlight
+        ctx.fillStyle = cssVar('--gold-soft');
+        ctx.globalAlpha = 0.22;
+        ctx.fillRect(pad.left, pad.top, xOf(16) - pad.left, yOf(12) - pad.top);
+        ctx.globalAlpha = 1.0;
+
+        const SHORT_FRONTIER = {
+          'AH_Structural_Alpha': '主策略 A+H多因子 ★',
+          'Pure_CS_Momentum': '纯截面20日动量',
+          'Donchian_Turtle': '唐奇安突破 (海龟)',
+          'Benchmark_50CN_50HK': '50%沪深300+50%恒指',
+          'Dual_MA_Trend': '双均线趋势 (MA20/60)',
+          'Bollinger_RSI_MeanRev': '布林带+RSI均值回归'
+        };
+
+        const pts = strategies.map(st => {
+          const dd = Math.abs(Number(st.full_3yr.max_drawdown_pct));
+          const cagr = Number(st.full_3yr.cagr_pct);
+          const sharpe = Number(st.full_3yr.sharpe);
+          const x = xOf(dd), y = yOf(cagr);
+          const r = Math.max(5, Math.min(12.5, 5 + Math.max(0, sharpe) * 5.0));
+          return {
+            id: st.id,
+            name: SHORT_FRONTIER[st.id] || st.name.slice(0, 12),
+            dd, cagr, sharpe, x, y, r,
+            labelY: y,
+            alignRight: x > W * 0.62 || st.id === 'Benchmark_50CN_50HK',
+            color: palette[st.id] || '#94a3b8'
+          };
+        });
+
+        // Sort by Y and enforce >= 16px vertical clearance within left/right label columns
+        [false, true].forEach(side => {
+          const group = pts.filter(p => p.alignRight === side).sort((a, b) => a.labelY - b.labelY);
+          for (let i = 1; i < group.length; i++) {
+            if (group[i].labelY - group[i - 1].labelY < 16) {
+              group[i].labelY = group[i - 1].labelY + 16;
+            }
+          }
+        });
+
+        pts.forEach(p => {
+          ctx.fillStyle = p.color;
+          ctx.globalAlpha = p.id === 'AH_Structural_Alpha' ? 0.92 : 0.76;
+          ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+          ctx.globalAlpha = 1.0;
+          if (p.id === 'AH_Structural_Alpha') {
+            ctx.strokeStyle = cssVar('--ink');
+            ctx.lineWidth = 1.5;
+            ctx.beginPath(); ctx.arc(p.x, p.y, p.r + 2.5, 0, Math.PI * 2); ctx.stroke();
+          }
+          const lx = p.alignRight ? (p.x - p.r - 8) : (p.x + p.r + 8);
+          if (Math.abs(p.labelY - p.y) > 3) {
+            ctx.strokeStyle = cssVar('--border-strong');
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(p.alignRight ? p.x - p.r - 2 : p.x + p.r + 2, p.y);
+            ctx.lineTo(lx + (p.alignRight ? 2 : -2), p.labelY);
+            ctx.stroke();
+          }
+          ctx.fillStyle = p.id === 'AH_Structural_Alpha' ? cssVar('--gold') : cssVar('--ink-2');
+          ctx.font = (p.id === 'AH_Structural_Alpha' ? '600 ' : '') + '11px -apple-system, "PingFang SC", sans-serif';
+          ctx.textAlign = p.alignRight ? 'right' : 'left';
+          ctx.fillText(p.name, lx, p.labelY + 3.5);
+        });
+      }
+      paint();
+      canvas._repaint = paint;
+    }
+
+    function drawRegimeBars(canvasId, strategies, palette) {
+      const canvas = document.getElementById(canvasId);
+      if (!canvas || !strategies) return;
+
+      function paint() {
+        const { ctx, W, H } = setupRetinaCanvas(canvas);
+        ctx.clearRect(0, 0, W, H);
+        const pad = { left: 50, right: 18, top: 24, bottom: 30 };
+        const plotW = W - pad.left - pad.right;
+        const plotH = H - pad.top - pad.bottom;
+
+        const focusIds = ['AH_Structural_Alpha', 'Benchmark_50CN_50HK', 'Pure_CS_Momentum', 'Donchian_Turtle'];
+        const focus = focusIds.map(id => strategies.find(s => s.id === id)).filter(Boolean);
+        const years = [
+          { key: 'year_2024_pct', label: '2024 复苏行情' },
+          { key: 'year_2025_pct', label: '2025 结构牛市' },
+          { key: 'year_2026_pct', label: '2026 熊市盲测' }
+        ];
+
+        let minV = -20, maxV = 78;
+        const yOf = v => pad.top + plotH - ((v - minV) / (maxV - minV)) * plotH;
+
+        ctx.font = '10.5px "JetBrains Mono", "SF Mono", monospace';
+        ctx.strokeStyle = cssVar('--grid-line');
+        ctx.fillStyle = cssVar('--ink-3');
+        [-20, 0, 20, 40, 60, 75].forEach(yv => {
+          const y = Math.round(yOf(yv)) + 0.5;
+          ctx.strokeStyle = yv === 0 ? cssVar('--zero-line') : cssVar('--grid-line');
+          ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(W - pad.right, y); ctx.stroke();
+          ctx.textAlign = 'right';
+          ctx.fillText((yv > 0 ? '+' : '') + yv + '%', pad.left - 7, y + 3.5);
+        });
+
+        // Mini legend at top
+        const shortLbl = { 'AH_Structural_Alpha': '主策略', 'Benchmark_50CN_50HK': 'A+H基准', 'Pure_CS_Momentum': '纯动量', 'Donchian_Turtle': '唐奇安' };
+        let lx = pad.left;
+        focus.forEach(st => {
+          ctx.fillStyle = palette[st.id];
+          ctx.fillRect(lx, 6, 8, 8);
+          ctx.fillStyle = cssVar('--ink-2');
+          ctx.font = '11px -apple-system, "PingFang SC", sans-serif';
+          ctx.textAlign = 'left';
+          ctx.fillText(shortLbl[st.id], lx + 12, 14);
+          lx += 68;
+        });
+
+        const groupW = plotW / years.length;
+        const barW = Math.min(20, (groupW * 0.68) / focus.length);
+        const yZero = yOf(0);
+
+        years.forEach((yr, gi) => {
+          const gx = pad.left + gi * groupW + (groupW - barW * focus.length - (focus.length - 1) * 4) / 2;
+          focus.forEach((st, bi) => {
+            const val = Number(st[yr.key] || 0);
+            const x = gx + bi * (barW + 4);
+            const y = yOf(val);
+            ctx.fillStyle = palette[st.id];
+            const topY = Math.min(y, yZero);
+            const bh = Math.max(1.5, Math.abs(y - yZero));
+            ctx.beginPath();
+            ctx.roundRect(x, topY, barW, bh, 2);
+            ctx.fill();
+          });
+          ctx.fillStyle = cssVar('--ink-2');
+          ctx.font = '11.5px -apple-system, "PingFang SC", sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(yr.label, pad.left + (gi + 0.5) * groupW, H - 9);
+        });
+      }
+      paint();
+      canvas._repaint = paint;
+    }
+
     /* ==================== VIEW 3: SCREENER ==================== */
     async function loadScreener() {
       const res = await fetch('/api/signals?account_id=live_paper');
@@ -1343,8 +1614,7 @@
     }
 
     function jumpToKline(sym) {
-      const firstTab = document.querySelectorAll('.nav-tab')[0];
-      switchView('desk', firstTab);
+      switchView('desk');
       loadKline(sym, sym);
       document.getElementById('kline-panel').scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
@@ -1416,7 +1686,7 @@
           { label: 'A+H基准', color: '#64748b', width: 1.3, dashed: true, values: nav.map(r => Number(r.benchmark_return_pct || 0)) }
         ],
         nav.map(r => Number(r.drawdown_pct || 0)),
-        { readoutId: 'replay-readout' }
+        { readoutId: 'replay-readout', tooltipId: 'tip-replay' }
       );
     }
 
@@ -1443,8 +1713,8 @@
     function setupRetinaCanvas(canvas) {
       const dpr = window.devicePixelRatio || 2;
       const rect = canvas.getBoundingClientRect();
-      const cssW = Math.max(rect.width, 320);
-      const cssH = Math.max(rect.height, 200);
+      const cssW = Math.max(rect.width, 300);
+      const cssH = Math.max(rect.height, 180);
       if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
         canvas.width = Math.round(cssW * dpr);
         canvas.height = Math.round(cssH * dpr);
@@ -1457,6 +1727,15 @@
     function fmtAxisPct(val) {
       const clean = Math.abs(val) < 0.05 ? 0 : val;
       return (clean > 0 ? '+' : '') + clean.toFixed(1) + '%';
+    }
+
+    function positionTooltip(tipEl, x, y, boxW) {
+      if (!tipEl) return;
+      tipEl.style.display = 'block';
+      const tipW = tipEl.offsetWidth || 180;
+      const left = (x + 16 + tipW > boxW - 8) ? Math.max(8, x - tipW - 14) : (x + 14);
+      tipEl.style.left = left + 'px';
+      tipEl.style.top = Math.max(10, y) + 'px';
     }
 
     function renderDeskNavChart() {
@@ -1480,6 +1759,7 @@
         ],
         ddVals,
         {
+          tooltipId: 'tip-desk-nav',
           onHover: (idx) => {
             if (idx < 0 || idx >= rows.length) return;
             const sv = stratVals[idx], bv = benchVals[idx], dv = ddVals[idx], av = sv - bv;
@@ -1499,8 +1779,10 @@
     function drawDualPanePerformanceChart(canvasId, labels, seriesList, drawdownValues, opts = {}) {
       const canvas = document.getElementById(canvasId);
       if (!canvas || !labels || !labels.length) return;
+      const tipEl = opts.tooltipId ? document.getElementById(opts.tooltipId) : null;
 
       let hoverIdx = labels.length - 1;
+      let isMouseInside = false;
 
       function paint() {
         const { ctx, W, H } = setupRetinaCanvas(canvas);
@@ -1667,12 +1949,27 @@
               rEl.innerHTML = `<span class="readout-kv"><span class="readout-k">日期</span><strong>${labels[hoverIdx]}</strong></span>` + items;
             }
           }
+
+          if (tipEl && isMouseInside) {
+            const lines = seriesList.slice(0, 4).map(s => {
+              const v = s.values[hoverIdx] || 0;
+              return `<div style="display:flex;justify-content:space-between;gap:14px"><span style="color:var(--ink-2)">${s.label}</span><strong class="${pnlClass(v)}">${fmtPct(v)}</strong></div>`;
+            }).join('');
+            const ddLine = hasDD
+              ? `<div style="display:flex;justify-content:space-between;gap:14px;border-top:1px solid var(--border);margin-top:3px;padding-top:3px"><span style="color:var(--ink-3)">水下回撤</span><span class="down">${fmtPct(drawdownValues[hoverIdx])}</span></div>`
+              : '';
+            tipEl.innerHTML = `<div style="color:var(--ink-3);margin-bottom:3px">${labels[hoverIdx]}</div>${lines}${ddLine}`;
+            positionTooltip(tipEl, hx, 18, W);
+          } else if (tipEl) {
+            tipEl.style.display = 'none';
+          }
         }
       }
 
       paint();
       canvas._repaint = paint;
       canvas.onmousemove = (ev) => {
+        isMouseInside = true;
         const rect = canvas.getBoundingClientRect();
         const padLeft = 58, padRight = 18;
         const plotW = rect.width - padLeft - padRight;
@@ -1681,17 +1978,23 @@
         paint();
       };
       canvas.onmouseleave = () => {
+        isMouseInside = false;
         hoverIdx = labels.length - 1;
         paint();
       };
     }
 
-    /* ==================== RETINA CANDLESTICK + RIGHT-AXIS CALLOUTS ==================== */
-    function drawCandlestickChart(canvasId, candles) {
+    /* ==================== RETINA CANDLESTICK + B/S PINS + ANTI-COLLISION TAGS ==================== */
+    function drawCandlestickChart(canvasId, candles, tradeMarkers = []) {
       const canvas = document.getElementById(canvasId);
       if (!canvas || !candles || !candles.length) return;
+      const tipEl = document.getElementById('tip-kline');
+
+      const markerByDate = {};
+      tradeMarkers.forEach(m => { markerByDate[m.date] = m; });
 
       let hoverIdx = candles.length - 1;
+      let isMouseInside = false;
 
       function updateReadout(c) {
         if (!c) return;
@@ -1706,7 +2009,6 @@
         document.getElementById('kr-ma20').textContent = c.ma20 ? c.ma20.toFixed(3) : '--';
         document.getElementById('kr-ma50').textContent = c.ma50 ? c.ma50.toFixed(3) : '--';
         document.getElementById('kr-stop').textContent = c.stop ? c.stop.toFixed(3) : '--';
-        document.getElementById('kr-rsi').textContent = c.rsi14 ? c.rsi14.toFixed(1) : '--';
       }
 
       function drawRightTag(ctx, x, y, text, bgColor, textColor) {
@@ -1725,7 +2027,7 @@
         const { ctx, W, H } = setupRetinaCanvas(canvas);
         ctx.clearRect(0, 0, W, H);
 
-        const pad = { left: 58, right: 66, top: 12, bottom: 24 };
+        const pad = { left: 56, right: 66, top: 16, bottom: 24 };
         const gap = 16;
         const usableH = H - pad.top - pad.bottom - gap;
         const priceH = Math.round(usableH * 0.77);
@@ -1740,11 +2042,11 @@
           maxVol = Math.max(maxVol, c.volume || 0);
         });
         const span = Math.max(maxP - minP, minP * 0.02);
-        minP -= span * 0.06;
-        maxP += span * 0.06;
+        minP -= span * 0.08;
+        maxP += span * 0.08;
 
         const stepX = plotW / candles.length;
-        const bodyW = Math.max(2.5, Math.min(9, stepX * 0.64));
+        const bodyW = Math.max(2.2, Math.min(8.5, stepX * 0.64));
         const xCenter = i => pad.left + (i + 0.5) * stepX;
         const yPrice = p => pad.top + priceH - ((p - minP) / (maxP - minP)) * priceH;
         const decimals = maxP >= 100 ? 1 : 3;
@@ -1761,7 +2063,6 @@
           ctx.fillText(val.toFixed(decimals), pad.left - 8, y + 3.5);
         }
 
-        // Volume separator & label
         ctx.strokeStyle = cssVar('--border');
         ctx.beginPath(); ctx.moveTo(pad.left, volTop + 0.5); ctx.lineTo(W - pad.right, volTop + 0.5); ctx.stroke();
         ctx.font = '10px "JetBrains Mono", "SF Mono", monospace';
@@ -1821,16 +2122,47 @@
         drawIndicator('ma50', cssVar('--indigo'), 1.5, false);
         drawIndicator('stop', upCol, 1.15, true);
 
-        // Right-Axis Floating Price Callout Tags (Latest Close & ATR Stop)
+        // Draw Historical Strategy B / S Execution Pins on exact candle dates
+        candles.forEach((c, i) => {
+          const mk = markerByDate[c.date];
+          if (!mk) return;
+          const xc = Math.round(xCenter(i));
+          const isBuy = mk.side === 'BUY';
+          const pinCol = isBuy ? upCol : dnCol;
+          const py = isBuy ? Math.min(pad.top + priceH - 8, yPrice(c.low) + 13) : Math.max(pad.top + 10, yPrice(c.high) - 13);
+
+          ctx.fillStyle = pinCol;
+          ctx.beginPath();
+          ctx.roundRect(xc - 7, py - 7, 14, 14, 3);
+          ctx.fill();
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold 9.5px "JetBrains Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(isBuy ? 'B' : 'S', xc, py + 3.2);
+        });
+
+        // Right-Axis Floating Price Callout Tags with Anti-Collision Resolver
         const lastC = candles[candles.length - 1];
         const rightEdge = W - pad.right;
-        if (lastC.stop) {
-          drawRightTag(ctx, rightEdge, yPrice(lastC.stop), lastC.stop.toFixed(decimals), cssVar('--up-soft'), upCol);
+        let yCloseTag = yPrice(lastC.close);
+        let yStopTag = lastC.stop ? yPrice(lastC.stop) : null;
+        if (yStopTag !== null && Math.abs(yCloseTag - yStopTag) < 18) {
+          const mid = (yCloseTag + yStopTag) / 2;
+          if (yCloseTag <= yStopTag) {
+            yCloseTag = mid - 9.5;
+            yStopTag = mid + 9.5;
+          } else {
+            yStopTag = mid - 9.5;
+            yCloseTag = mid + 9.5;
+          }
+        }
+        if (yStopTag !== null && lastC.stop) {
+          drawRightTag(ctx, rightEdge, yStopTag, lastC.stop.toFixed(decimals), cssVar('--up-soft'), upCol);
         }
         drawRightTag(
           ctx,
           rightEdge,
-          yPrice(lastC.close),
+          yCloseTag,
           lastC.close.toFixed(decimals),
           lastC.close >= lastC.open ? upCol : dnCol,
           '#ffffff'
@@ -1855,27 +2187,47 @@
           ctx.beginPath(); ctx.moveTo(pad.left, hy); ctx.lineTo(rightEdge, hy); ctx.stroke();
           ctx.setLineDash([]);
           updateReadout(c);
+
+          if (tipEl && isMouseInside) {
+            const prev = hoverIdx > 0 ? candles[hoverIdx - 1].close : c.open;
+            const chg = ((c.close / prev) - 1) * 100;
+            const mk = markerByDate[c.date];
+            const mkHtml = mk
+              ? `<div style="margin-top:4px;padding-top:4px;border-top:1px solid var(--border);color:${mk.side==='BUY'?'var(--up)':'var(--down)'}">★ ${mk.source}: ${mk.side} ${mk.qty}股 @ ${mk.price}</div>`
+              : '';
+            tipEl.innerHTML = `
+              <div style="display:flex;justify-content:space-between;gap:14px;color:var(--ink-3);margin-bottom:2px"><span>${c.date}</span><strong class="${pnlClass(chg)}">${fmtPct(chg)}</strong></div>
+              <div style="display:flex;justify-content:space-between;gap:14px"><span style="color:var(--ink-2)">收盘 / 止损</span><span><strong>${c.close.toFixed(decimals)}</strong> / <span class="up">${c.stop ? c.stop.toFixed(decimals) : '--'}</span></span></div>
+              <div style="display:flex;justify-content:space-between;gap:14px"><span style="color:var(--ink-2)">RSI-14</span><span>${c.rsi14.toFixed(1)}</span></div>
+              ${mkHtml}
+            `;
+            positionTooltip(tipEl, hx, 16, rightEdge);
+          } else if (tipEl) {
+            tipEl.style.display = 'none';
+          }
         }
       }
 
       paint();
       canvas._repaint = paint;
       canvas.onmousemove = (ev) => {
+        isMouseInside = true;
         const rect = canvas.getBoundingClientRect();
-        const padLeft = 58, padRight = 66;
+        const padLeft = 56, padRight = 66;
         const plotW = rect.width - padLeft - padRight;
         const relX = Math.max(0, Math.min(plotW - 0.1, ev.clientX - rect.left - padLeft));
         hoverIdx = Math.min(candles.length - 1, Math.max(0, Math.floor((relX / Math.max(plotW, 1)) * candles.length)));
         paint();
       };
       canvas.onmouseleave = () => {
+        isMouseInside = false;
         hoverIdx = candles.length - 1;
         paint();
       };
     }
 
     function redrawAllCanvases() {
-      ['canvas-desk-nav', 'canvas-kline', 'canvas-research', 'canvas-replay'].forEach(id => {
+      ['canvas-desk-nav', 'canvas-kline', 'canvas-research', 'canvas-frontier', 'canvas-regimes', 'canvas-replay'].forEach(id => {
         const el = document.getElementById(id);
         if (el && el._repaint && el.offsetParent !== null) el._repaint();
       });
@@ -1884,8 +2236,7 @@
 
     window.addEventListener('resize', () => redrawAllCanvases());
     loadOverview();
-    // Pre-hydrate Replay & Gateways in background so View 4 opens instantaneously
-    setTimeout(() => { loadReplayStatus(); loadGateways(); }, 600);
+    setTimeout(() => { loadReplayStatus(); loadGateways(); }, 500);
   </script>
 </body>
 </html>
