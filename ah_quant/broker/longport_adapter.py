@@ -22,6 +22,7 @@ import requests
 from dotenv import load_dotenv
 
 from ah_quant.broker.base import AccountSummary, BasePaperBroker, OrderRecord, PositionRecord
+from ah_quant.risk.guardian import PreTradeRiskGuardian, append_audit_event
 from ah_quant.universe import ASSET_BY_SYMBOL
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -443,10 +444,30 @@ class LongPortPaperBroker(BasePaperBroker):
                 avail_qty[s] = int(float(pos.available_quantity))
 
         open_order_syms: set[str] = set()
+        active_orders = []
         for o in ctx.today_orders():
             st = str(o.status).split(".")[-1]
             if st in ACTIVE_LP_ORDER_STATUSES:
                 open_order_syms.add(str(o.symbol))
+                active_orders.append(o)
+
+        # Pre-trade cash audit: if open pending buy orders exceed budget_hkd * 0.995, trim cash-anchor leg (3053.HK)
+        pending_buy_hkd = sum(
+            float(o.quantity) * float(o.price or 0.0)
+            for o in active_orders
+            if "Buy" in str(o.side)
+        )
+        if pending_buy_hkd > self.budget_hkd * 0.995:
+            for o in active_orders:
+                if str(o.symbol) == "3053.HK" and "Buy" in str(o.side):
+                    ctx.cancel_order(str(o.order_id))
+                    open_order_syms.discard("3053.HK")
+                    pending_buy_hkd -= float(o.quantity) * float(o.price or 0.0)
+                    append_audit_event(
+                        "CASH_GUARD_TRIM_CANCEL",
+                        {"order_id": str(o.order_id), "symbol": "3053.HK", "reason": "Trimmed to enforce zero-margin HKD sleeve cap"},
+                    )
+                    break
 
         all_lp_syms = sorted(set(agg_weights.keys()) | set(cur_qty.keys()))
         hk_prices = self.fetch_hk_prices(all_lp_syms)
@@ -464,7 +485,7 @@ class LongPortPaperBroker(BasePaperBroker):
                 continue
             lot = proxy_meta[lp_sym].lot_size if lp_sym in proxy_meta else 100
             tw = agg_weights.get(lp_sym, 0.0)
-            tgt_lots = int((self.budget_hkd * 0.98 * tw) // (px * lot)) if tw > 0 else 0
+            tgt_lots = int((self.budget_hkd * 0.985 * tw) // (px * lot)) if tw > 0 else 0
             tgt_q = tgt_lots * lot
             if held - tgt_q >= lot:
                 sell_q = min(avail_qty.get(lp_sym, held), ((held - tgt_q) // lot) * lot)
@@ -480,7 +501,11 @@ class LongPortPaperBroker(BasePaperBroker):
                     )
                     submitted.append(rec)
 
-        # 2. Process BUYs within HK$1,000,000 budget
+        # 2. Process BUYs through Independent Pre-Trade Risk Guardian (Zero-Margin Sequential Cash Cap)
+        invested_hkd = sum(cur_qty.get(s, 0) * hk_prices.get(s, 0.0) for s in cur_qty)
+        remaining_sleeve_hkd = max(0.0, self.budget_hkd - invested_hkd - pending_buy_hkd)
+
+        proposed_buys = []
         for lp_sym, tw in sorted(agg_weights.items(), key=lambda x: -x[1]):
             if lp_sym in open_order_syms:
                 continue
@@ -489,21 +514,52 @@ class LongPortPaperBroker(BasePaperBroker):
             if px <= 0:
                 continue
             held = cur_qty.get(lp_sym, 0)
-            budget_for_sym = self.budget_hkd * 0.975 * tw
+            budget_for_sym = self.budget_hkd * 0.985 * tw
             tgt_lots = int(budget_for_sym // (px * p.lot_size))
             tgt_q = tgt_lots * p.lot_size
             delta_q = ((tgt_q - held) // p.lot_size) * p.lot_size
             if delta_q >= p.lot_size:
-                srcs = "+".join(source_map.get(lp_sym, [lp_sym]))
-                rec = self.place_order(
-                    symbol=srcs.split("+")[0] if srcs.split("+")[0] in CN_TO_HK_PROXY and len(source_map[lp_sym]) == 1 else lp_sym,
-                    side="BUY",
-                    qty=delta_q,
-                    market_price=px,
-                    fx_hkdcny=fx_hkdcny,
-                    trade_date=trade_date,
-                    reason=f"AH-Alpha信号({srcs}->{lp_sym}, 目标权重{tw*100:.1f}%)",
+                proposed_buys.append(
+                    {
+                        "lp_symbol": lp_sym,
+                        "price": px,
+                        "lot_size": p.lot_size,
+                        "qty": delta_q,
+                        "tw": tw,
+                        "is_cash_anchor": lp_sym == "3053.HK",
+                        "sources": source_map.get(lp_sym, [lp_sym]),
+                    }
                 )
-                submitted.append(rec)
+
+        guardian = PreTradeRiskGuardian()
+        approved_buys = guardian.enforce_sequential_cash_cap(
+            proposed_buys, available_cash=remaining_sleeve_hkd, total_equity=self.budget_hkd
+        )
+
+        for item in approved_buys:
+            lp_sym = item["lp_symbol"]
+            srcs_list = item["sources"]
+            srcs = "+".join(srcs_list)
+            order_sym = srcs_list[0] if (srcs_list[0] in CN_TO_HK_PROXY and len(srcs_list) == 1) else lp_sym
+            rec = self.place_order(
+                symbol=order_sym,
+                side="BUY",
+                qty=int(item["qty"]),
+                market_price=float(item["price"]),
+                fx_hkdcny=fx_hkdcny,
+                trade_date=trade_date,
+                reason=f"AH-Alpha信号({srcs}->{lp_sym}, 目标权重{item['tw']*100:.1f}%)",
+            )
+            append_audit_event(
+                "LONGPORT_ORDER_SUBMITTED",
+                {
+                    "order_id": rec.order_id,
+                    "symbol": lp_sym,
+                    "qty": item["qty"],
+                    "price_hkd": item["price"],
+                    "risk_adjusted": item.get("risk_adjusted", False),
+                },
+            )
+            submitted.append(rec)
 
         return submitted

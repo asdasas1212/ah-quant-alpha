@@ -401,6 +401,37 @@
       color: var(--ink-2); display: flex; flex-direction: column; gap: 6px;
     }
 
+    .risk-kpi-row {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 12px;
+    }
+    .risk-mini-label { font-size: 11px; color: var(--ink-3); }
+    .risk-mini-val { font-size: 16px; font-weight: 600; margin-top: 3px; }
+    .risk-mini-sub { font-size: 11px; color: var(--ink-3); margin-top: 2px; }
+    .risk-gates-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .rgate-box {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+    }
+    .corr-table { width: 100%; border-collapse: collapse; font-size: 11.5px; text-align: center; }
+    .corr-table th, .corr-table td { padding: 8px 6px; border: 1px solid var(--border); }
+    .corr-table th { background: var(--surface-2); color: var(--ink-2); font-weight: 500; }
+
     /* Toast Notification */
     .toast {
       position: fixed; right: 24px; bottom: 24px; z-index: 90;
@@ -449,6 +480,14 @@
       <span class="tele-item"><span id="led-hk" class="led standby"></span><span id="lbl-hk">港股 休市</span></span>
       <span class="tele-item hide-compact mono muted" id="lbl-countdown">--</span>
       <span class="tele-item">HKD/CNY <strong id="lbl-fx" class="mono" style="color:var(--ink)">0.8520</strong></span>
+      <button class="icon-btn" onclick="exportTearsheet()" title="导出当前账户机构级风控与策略归因报告 (JSON)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+          <polyline points="7 10 12 15 17 10"></polyline>
+          <line x1="12" y1="15" x2="12" y2="3"></line>
+        </svg>
+        <span>报告</span>
+      </button>
       <button class="icon-btn" id="btn-sync" onclick="triggerSync()" title="同步最新实时行情与长桥官方模拟盘">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
@@ -566,6 +605,29 @@
           </div>
 
           <div class="attr-card" id="factor-attr-box"></div>
+        </div>
+      </div>
+
+      <!-- Independent Pre-Trade Risk Guardian (VaR / CVaR / 6 Gates) + Cross-Asset Correlation Matrix -->
+      <div class="two-col" style="margin-bottom:18px">
+        <div class="panel" style="margin-bottom:0">
+          <div class="panel-head">
+            <div>
+              <div class="panel-title">独立风控守卫与组合事前风险 (Risk Guardian & Ex-Ante VaR)</div>
+              <div class="panel-subtitle">基于 60 日实现协方差矩阵 Σ 测算事前波动率、历史模拟 VaR/CVaR 与六道硬风控门禁</div>
+            </div>
+          </div>
+          <div id="risk-guardian-box"></div>
+        </div>
+
+        <div class="panel" style="margin-bottom:0">
+          <div class="panel-head">
+            <div>
+              <div class="panel-title">组合成分 60 日收益率相关性矩阵 (Correlation Matrix)</div>
+              <div class="panel-subtitle">低相关性跨赛道配置（红利金融 + 消费龙头 + 国债/货币锚）显著降低组合整体波动</div>
+            </div>
+          </div>
+          <div id="corr-matrix-box" class="table-scroll"></div>
         </div>
       </div>
 
@@ -983,6 +1045,17 @@
       loadKline(universeList[nextIdx].symbol, universeList[nextIdx].symbol);
     }
 
+    function exportTearsheet() {
+      const url = '/api/export/tearsheet?account_id=' + encodeURIComponent(currentAccount);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = '';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      showToast('已生成并导出机构级风控与策略归因报告');
+    }
+
     async function triggerSync() {
       const btn = document.getElementById('btn-sync');
       btn.classList.add('spinning');
@@ -1069,6 +1142,7 @@
 
       renderDeskNavChart();
       renderAllocationCard(data.allocation || []);
+      renderRiskPanels(data.risk || null);
       renderOrdersTable(data.orders || []);
       renderPositionsTable(data.positions || []);
 
@@ -1131,6 +1205,71 @@
         </div>
         <div class="alloc-list">${itemsHtml}</div>
       `;
+    }
+
+    function renderRiskPanels(risk) {
+      const gBox = document.getElementById('risk-guardian-box');
+      const cBox = document.getElementById('corr-matrix-box');
+      if (!risk || !gBox || !cBox) return;
+
+      const gatesHtml = (risk.gates || []).map(g => `
+        <div class="rgate-box">
+          <div style="display:flex;align-items:center;gap:7px;min-width:0">
+            <span class="led ${g.passed ? 'open' : 'standby'}" style="background:${g.passed ? 'var(--down)' : 'var(--up)'}"></span>
+            <span style="font-weight:500;white-space:nowrap">${g.name}</span>
+          </div>
+          <span class="mono muted" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${g.detail}</span>
+        </div>
+      `).join('');
+
+      gBox.innerHTML = `
+        <div class="risk-kpi-row mono">
+          <div>
+            <div class="risk-mini-label">事前年化波动率</div>
+            <div class="risk-mini-val">${Number(risk.ex_ante_vol_pct).toFixed(2)}%</div>
+            <div class="risk-mini-sub">分散化比 ${Number(risk.diversification_ratio).toFixed(2)}x</div>
+          </div>
+          <div>
+            <div class="risk-mini-label">1日 95% VaR</div>
+            <div class="risk-mini-val down">-${Number(risk.var_95_1d_pct).toFixed(2)}%</div>
+            <div class="risk-mini-sub">${fmtMoney(risk.var_95_1d_cny)}</div>
+          </div>
+          <div>
+            <div class="risk-mini-label">1日 95% CVaR</div>
+            <div class="risk-mini-val down">-${Number(risk.cvar_95_1d_pct).toFixed(2)}%</div>
+            <div class="risk-mini-sub">${fmtMoney(risk.cvar_95_1d_cny)}</div>
+          </div>
+          <div>
+            <div class="risk-mini-label">相对A+H基准 Beta</div>
+            <div class="risk-mini-val gold">${Number(risk.beta_to_ah_bench).toFixed(2)}</div>
+            <div class="risk-mini-sub">60日协方差窗口</div>
+          </div>
+        </div>
+        <div class="risk-gates-grid">${gatesHtml}</div>
+      `;
+
+      const cm = risk.correlation_matrix || {};
+      const labels = cm.labels || [];
+      const names = cm.display_names || [];
+      const mat = cm.matrix || [];
+      if (!labels.length) {
+        cBox.innerHTML = `<div class="muted" style="padding:24px;text-align:center">暂无活跃风险敞口</div>`;
+        return;
+      }
+      const headCols = labels.map((l, i) => `<th class="mono" title="${names[i] || l}">${l}</th>`).join('');
+      const bodyRows = mat.map((row, i) => {
+        const cells = row.map((val, j) => {
+          const isDiag = i === j;
+          const alpha = isDiag ? 0.16 : Math.min(0.28, Math.abs(val) * 0.35);
+          const bg = isDiag
+            ? 'var(--surface-2)'
+            : (val > 0.15 ? `rgba(229, 192, 123, ${alpha})` : (val < -0.05 ? `rgba(16, 185, 129, ${alpha})` : 'transparent'));
+          return `<td class="mono" style="background:${bg};color:${isDiag ? 'var(--ink-3)' : 'var(--ink)'}">${val.toFixed(2)}</td>`;
+        }).join('');
+        return `<tr><th class="mono" style="text-align:left">${labels[i]} <span class="muted" style="font-weight:400">${(names[i] || '').slice(0, 7)}</span></th>${cells}</tr>`;
+      }).join('');
+
+      cBox.innerHTML = `<table class="corr-table"><thead><tr><th>标的</th>${headCols}</tr></thead><tbody>${bodyRows}</tbody></table>`;
     }
 
     function renderPositionsTable(positions) {

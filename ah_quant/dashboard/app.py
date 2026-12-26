@@ -29,6 +29,7 @@ from ah_quant.broker.futu_adapter import FutuPaperBroker
 from ah_quant.broker.local_paper import LocalPaperBroker
 from ah_quant.broker.longport_adapter import CN_TO_HK_PROXY, LongPortPaperBroker
 from ah_quant.data.market_data import MarketDataProvider
+from ah_quant.risk.guardian import compute_portfolio_risk_report
 from ah_quant.runner.paper_daemon import InteractiveReplaySession, PaperTradingDaemon
 from ah_quant.strategy.factors import calc_atr, calc_rsi
 from ah_quant.strategy.structural_alpha import AHStructuralAlphaStrategy, StrategyConfig
@@ -215,6 +216,16 @@ def api_overview(
     allocation = _build_allocation_blueprint(
         positions, orders, summary_dict["total_equity_cny"], summary_dict["cash_cny"]
     )
+    _o, _h, _l, close_df, _v, _t = _provider.load_universe_panels("2025-06-01")
+    risk_report = compute_portfolio_risk_report(
+        close_df=close_df,
+        allocation=allocation,
+        total_equity_cny=summary_dict["total_equity_cny"],
+        daily_return_pct=summary_dict["daily_return_pct"],
+        max_drawdown_pct=summary_dict["max_drawdown_pct"],
+        free_cash_cny=summary_dict["cash_cny"],
+        broker_channel_verified=True,
+    )
     now_dt = dt.datetime.now()
     return JSONResponse(
         {
@@ -226,6 +237,7 @@ def api_overview(
             "heartbeat": heartbeat,
             "summary": summary_dict,
             "allocation": allocation,
+            "risk": risk_report,
             "positions": positions,
             "orders": orders,
             "nav_history": nav_history,
@@ -460,6 +472,32 @@ def api_force_sync():
     daemon = PaperTradingDaemon()
     status = daemon.sync_live_paper_account()
     return JSONResponse(status)
+
+
+@app.get("/api/export/tearsheet")
+def api_export_tearsheet(
+    account_id: str = Query("longport_paper", pattern="^(longport_paper|walkforward_90d|live_paper)$")
+):
+    ov_resp = api_overview(account_id=account_id)
+    ov_data = json.loads(ov_resp.body.decode("utf-8"))
+    res_data = json.loads(REPORT_FILE.read_text(encoding="utf-8")) if REPORT_FILE.exists() else {}
+    tearsheet = {
+        "exported_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "system": "AH-Quant-Alpha Industrial Multi-Factor Desk",
+        "account_id": account_id,
+        "account_summary": ov_data.get("summary"),
+        "pre_trade_and_portfolio_risk": ov_data.get("risk"),
+        "target_allocation": ov_data.get("allocation"),
+        "active_positions": ov_data.get("positions"),
+        "execution_orders": ov_data.get("orders", [])[:30],
+        "empirical_3yr_benchmark_comparison": res_data.get("strategies", []),
+    }
+    return JSONResponse(
+        tearsheet,
+        headers={
+            "Content-Disposition": f'attachment; filename="ah_quant_tearsheet_{account_id}_{dt.date.today().isoformat()}.json"'
+        },
+    )
 
 
 @app.get("/api/replay/status")
