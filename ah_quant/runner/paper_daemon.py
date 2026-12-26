@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import threading
 import time
 from pathlib import Path
 from typing import Dict, Optional
@@ -27,12 +26,15 @@ from ah_quant.broker.local_paper import LocalPaperBroker
 from ah_quant.broker.longport_adapter import (
     LP_CASH_ANCHOR_SYMBOL,
     LP_EXTRA_STAMP_FRICTION,
+    LP_SYMBOL_META,
     LP_TO_CANONICAL_SYMBOL,
     LongPortPaperBroker,
     PREOPEN_UNREPORTED_STATUSES,
+    compute_hk_proxy_chandelier_stops,
     resolve_lp_instrument,
 )
 from ah_quant.data.market_data import MarketDataProvider
+from ah_quant.io_guard import FileLock, atomic_write_json, read_json_safe
 from ah_quant.notify.feishu import get_notifier
 from ah_quant.strategy.factors import compute_factor_panels
 from ah_quant.strategy.structural_alpha import AHStructuralAlphaStrategy, StrategyConfig
@@ -45,10 +47,7 @@ RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
 
 def load_app_config() -> dict:
     cfg_path = PROJECT_ROOT / "config" / "default_config.json"
-    if cfg_path.exists():
-        with open(cfg_path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {}
+    return read_json_safe(cfg_path, dict)
 
 
 def build_strategy_config(app_cfg: dict) -> StrategyConfig:
@@ -71,35 +70,54 @@ def build_strategy_config(app_cfg: dict) -> StrategyConfig:
 
 
 class PaperTradingDaemon:
-    def __init__(self, db_path: Optional[Path] = None):
+    def __init__(self, db_path: Optional[Path] = None, runtime_dir: Optional[Path] = None):
         self.app_cfg = load_app_config()
         self.strat_cfg = build_strategy_config(self.app_cfg)
         self.initial_capital = float(self.app_cfg.get("initial_capital_cny", 200_000.0))
+        self.runtime_dir = Path(runtime_dir) if runtime_dir else RUNTIME_DIR
+        self.runtime_dir.mkdir(parents=True, exist_ok=True)
         self.provider = MarketDataProvider()
         self.strategy = AHStructuralAlphaStrategy(self.strat_cfg)
         self.live_broker = LocalPaperBroker("live_paper", self.initial_capital, db_path=db_path)
         self.wf_broker = LocalPaperBroker("walkforward_90d", self.initial_capital, db_path=db_path)
-        self.lp_broker = LongPortPaperBroker(float(self.app_cfg.get("longport_budget_cny", self.initial_capital)))
+        lp_budget = float(self.app_cfg.get("longport_budget_cny", self.initial_capital))
+        if runtime_dir is not None:
+            self.lp_broker = LongPortPaperBroker(
+                lp_budget,
+                sleeve_state_path=self.runtime_dir / "longport_sleeve_state.json",
+                chase_state_path=self.runtime_dir / "order_chase_state.json",
+            )
+        else:
+            self.lp_broker = LongPortPaperBroker(lp_budget)
         self.notifier = get_notifier()
-        self.heartbeat_path = RUNTIME_DIR / "daemon_heartbeat.json"
-        self.daemon_state_path = RUNTIME_DIR / "daemon_state.json"
+        self.heartbeat_path = self.runtime_dir / "daemon_heartbeat.json"
+        self.daemon_state_path = self.runtime_dir / "daemon_state.json"
+        self.sync_lock_path = self.runtime_dir / "daemon_sync.lock"
+        self._state_lock_path = self.daemon_state_path.with_suffix(self.daemon_state_path.suffix + ".lock")
 
-    def _load_daemon_state(self) -> dict:
-        if self.daemon_state_path.exists():
-            try:
-                return json.loads(self.daemon_state_path.read_text(encoding="utf-8"))
-            except Exception:
-                pass
+    @staticmethod
+    def _default_daemon_state() -> dict:
         return {
             "last_lp_rebalance_date": "",
             "last_lp_signal_date": "",
+            "lp_pending_rebalance_followup": False,
             "last_local_rebalance_date": "",
             "lp_stop_cooldown": {},
             "local_stop_cooldown": {},
         }
 
+    def _load_daemon_state(self) -> dict:
+        with FileLock(self._state_lock_path):
+            loaded = read_json_safe(self.daemon_state_path, self._default_daemon_state)
+            if not isinstance(loaded, dict):
+                return self._default_daemon_state()
+            base = self._default_daemon_state()
+            base.update(loaded)
+            return base
+
     def _save_daemon_state(self, state: dict) -> None:
-        self.daemon_state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        with FileLock(self._state_lock_path):
+            atomic_write_json(self.daemon_state_path, state)
 
     @staticmethod
     def _latest_chandelier_stops_from_panels(panels: Dict[str, pd.DataFrame], idx: int, mult: float) -> Dict[str, float]:
@@ -201,6 +219,7 @@ class PaperTradingDaemon:
 
             regime_label = "STRUCTURAL_ROTATION"
             if should_rebalance:
+                sub_o = open_df.iloc[: idx + 1]
                 sub_h = high_df.iloc[: idx + 1]
                 sub_l = low_df.iloc[: idx + 1]
                 sub_c = close_df.iloc[: idx + 1]
@@ -217,6 +236,7 @@ class PaperTradingDaemon:
                     fx_hkdcny=fx,
                     vol_df=sub_v,
                     cooldown_symbols=active_cd_syms,
+                    open_df=sub_o,
                 )
                 regime_label = plan.market_regime
                 if idx < len(close_df) - 1:
@@ -252,8 +272,13 @@ class PaperTradingDaemon:
 
     def sync_live_paper_account(self) -> dict:
         """
-        Run one live paper-trading daemon cycle across `live_paper` and `longport_paper`.
+        Run one live paper-trading daemon cycle across `live_paper` and `longport_paper`,
+        serialized across daemon and FastAPI `POST /api/sync` via OS-level `fcntl.flock`.
         """
+        with FileLock(self.sync_lock_path, timeout=90.0):
+            return self._sync_live_paper_account_locked()
+
+    def _sync_live_paper_account_locked(self) -> dict:
         now_dt = dt.datetime.now()
         today_s = now_dt.date().isoformat()
         cn_open = self.provider.is_market_open("CN", now_dt)
@@ -296,12 +321,13 @@ class PaperTradingDaemon:
             positions = self.live_broker.get_positions(live_prices, fx, as_of_date=today_s)
             for p in positions:
                 if p.market in open_markets and p.symbol != DEFENSIVE_BOND_SYMBOL and p.sellable_qty > 0:
-                    if p.stop_price > 0 and live_prices[p.symbol] < p.stop_price:
+                    cur_px = float(live_prices.get(p.symbol, p.market_price))
+                    if p.stop_price > 0 and cur_px < p.stop_price:
                         spec = ASSET_BY_SYMBOL[p.symbol]
                         sell_q = (p.sellable_qty // spec.lot_size) * spec.lot_size
                         if sell_q > 0:
                             q_obj = quotes.get(p.symbol)
-                            exec_px = float(q_obj.bid1) if (q_obj and q_obj.bid1 > 0) else live_prices[p.symbol]
+                            exec_px = float(q_obj.bid1) if (q_obj and q_obj.bid1 > 0) else cur_px
                             stop_rec = self.live_broker.place_order(
                                 symbol=p.symbol,
                                 side="SELL",
@@ -311,20 +337,21 @@ class PaperTradingDaemon:
                                 trade_date=today_s,
                                 prev_close=prev_closes.get(p.symbol),
                                 stop_price=p.stop_price,
-                                reason=f"盘中触发ATR吊灯风控止损 (现价 {live_prices[p.symbol]} < 止损线 {p.stop_price})",
+                                reason=f"盘中触发ATR吊灯风控止损 (现价 {cur_px} < 止损线 {p.stop_price})",
                             )
-                            d_state.setdefault("local_stop_cooldown", {})[p.symbol] = cooldown_exp
-                            local_stopped = True
-                            if self.app_cfg.get("broker_mode") != "longport":
-                                self.notifier.notify_stop_loss(
-                                    symbol=p.symbol,
-                                    name=spec.name,
-                                    qty=sell_q,
-                                    trigger_price=live_prices[p.symbol],
-                                    stop_line=p.stop_price,
-                                    limit_price=stop_rec.fill_price,
-                                    account_label="本地20万A+H仿真账本",
-                                )
+                            if stop_rec.status == "FILLED":
+                                d_state.setdefault("local_stop_cooldown", {})[p.symbol] = cooldown_exp
+                                local_stopped = True
+                                if self.app_cfg.get("broker_mode") != "longport":
+                                    self.notifier.notify_stop_loss(
+                                        symbol=p.symbol,
+                                        name=spec.name,
+                                        qty=sell_q,
+                                        trigger_price=cur_px,
+                                        stop_line=p.stop_price,
+                                        limit_price=stop_rec.fill_price,
+                                        account_label="本地20万A+H仿真账本",
+                                    )
 
         d_state["local_stop_cooldown"] = {
             sym: exp_dt for sym, exp_dt in d_state.get("local_stop_cooldown", {}).items() if exp_dt >= today_s
@@ -351,6 +378,7 @@ class PaperTradingDaemon:
             fx_hkdcny=fx,
             vol_df=vol_df,
             cooldown_symbols=active_local_cooldowns,
+            open_df=open_df,
         )
 
         # Only build / refresh next-session `PENDING_OPEN` order book outside active trading AND outside midday lunch break!
@@ -380,7 +408,7 @@ class PaperTradingDaemon:
                         queue_if_closed=True,
                         is_market_open=False,
                     )
-                if positions:
+                if positions or plan.orders:
                     d_state["last_local_rebalance_date"] = str(close_df.index[-1].date())
 
             last_bar_s = str(close_df.index[-1].date())
@@ -439,7 +467,22 @@ class PaperTradingDaemon:
                     if c_sym:
                         lp_cur_canon_pos[c_sym] = p.total_qty
 
-                # Compute latest LongPort-tailored strategy plan (with HK stamp friction & real incumbents)
+                # Pre-selection HKD Chandelier stop cascade: exclude canonical symbols whose HKEx proxy is below stop
+                # so `build_live_rebalance_plan` automatically cascades to the next qualified candidate!
+                hk_stops_map = compute_hk_proxy_chandelier_stops(self.provider)
+                hk_px_map = self.lp_broker.fetch_hk_prices(
+                    [s for s in LP_SYMBOL_META if s != LP_CASH_ANCHOR_SYMBOL]
+                )
+                canon_hk_stop_blocked = {
+                    c_sym
+                    for lp_s, c_sym in LP_TO_CANONICAL_SYMBOL.items()
+                    if lp_s != LP_CASH_ANCHOR_SYMBOL
+                    and hk_px_map.get(lp_s, 0.0) > 0
+                    and hk_stops_map.get(lp_s, 0.0) > 0
+                    and hk_px_map[lp_s] < hk_stops_map[lp_s]
+                }
+
+                # Compute latest LongPort-tailored strategy plan (with HK stamp friction, real incumbents & stop cascade)
                 lp_plan = self.strategy.build_live_rebalance_plan(
                     high_df,
                     low_df,
@@ -451,8 +494,9 @@ class PaperTradingDaemon:
                     fx_hkdcny=fx,
                     ignore_cn_lot_cap=True,
                     vol_df=vol_df,
-                    cooldown_symbols=canon_lp_cooldowns,
+                    cooldown_symbols=canon_lp_cooldowns | canon_hk_stop_blocked,
                     extra_friction_by_symbol=LP_EXTRA_STAMP_FRICTION,
+                    open_df=open_df,
                 )
                 expected_lp_syms = {
                     resolve_lp_instrument(s).lp_symbol for s, w in lp_plan.target_weights.items() if w > 0.005
@@ -499,9 +543,11 @@ class PaperTradingDaemon:
                     and (pending_buy_cny < self.lp_broker.budget_cny * 0.90)
                 )
 
+                has_pending_followup = bool(d_state.get("lp_pending_rebalance_followup", False))
                 if (
                     is_uninvested_bootstrap
                     or is_scheduled_rebalance
+                    or has_pending_followup
                     or bool(lp_stopped)
                     or needs_budget_resize
                     or has_superseded_preopen
@@ -516,7 +562,8 @@ class PaperTradingDaemon:
                             cooldown_lp_symbols=active_lp_cooldowns,
                         )
                     ]
-                    if is_scheduled_rebalance:
+                    d_state["lp_pending_rebalance_followup"] = bool(self.lp_broker.last_sync_has_deferred_buys)
+                    if is_scheduled_rebalance or (is_uninvested_bootstrap and len(lp_submitted) > 0):
                         d_state["last_lp_rebalance_date"] = today_s
                     d_state["last_lp_signal_date"] = lp_plan.signal_date
             except Exception as lp_exc:
@@ -543,8 +590,7 @@ class PaperTradingDaemon:
             "longport_chased_orders": len(lp_chased),
             "longport_stopped_orders": len(lp_stopped),
         }
-        with open(self.heartbeat_path, "w", encoding="utf-8") as f:
-            json.dump(status_payload, f, ensure_ascii=False, indent=2)
+        atomic_write_json(self.heartbeat_path, status_payload)
         return status_payload
 
     def run_forever(self) -> None:
@@ -559,8 +605,7 @@ class PaperTradingDaemon:
                     "last_heartbeat": dt.datetime.now().isoformat(timespec="seconds"),
                     "last_error": str(exc),
                 }
-                with open(self.heartbeat_path, "w", encoding="utf-8") as f:
-                    json.dump(err_payload, f, ensure_ascii=False, indent=2)
+                atomic_write_json(self.heartbeat_path, err_payload)
                 self.notifier.notify_system_alert(str(exc), "守护进程主循环异常")
             now_dt = dt.datetime.now()
             is_any_open = self.provider.is_market_open("CN", now_dt) or self.provider.is_market_open("HK", now_dt)
@@ -572,15 +617,15 @@ class InteractiveReplaySession:
     Thread-safe Weekend / Holiday Interactive Paper Trading Replay Sandbox (`account_id = "sandbox_replay"`).
     """
 
-    def __init__(self, db_path: Optional[Path] = None):
+    def __init__(self, db_path: Optional[Path] = None, state_file: Optional[Path] = None):
         cfg = load_app_config()
         self.initial_capital = float(cfg.get("initial_capital_cny", 200_000.0))
         self.provider = MarketDataProvider()
         self.strategy = AHStructuralAlphaStrategy(build_strategy_config(cfg))
         self.broker = LocalPaperBroker("sandbox_replay", self.initial_capital, db_path=db_path)
-        self.state_file = RUNTIME_DIR / "replay_cursor.json"
+        self.state_file = Path(state_file) if state_file else (RUNTIME_DIR / "replay_cursor.json")
+        self._lock_path = self.state_file.with_suffix(self.state_file.suffix + ".lock")
         self._panels = None
-        self._lock = threading.Lock()
 
     def _get_panels(self):
         if self._panels is None:
@@ -588,7 +633,7 @@ class InteractiveReplaySession:
         return self._panels
 
     def reset(self, lookback_days: int = 120) -> dict:
-        with self._lock:
+        with FileLock(self._lock_path):
             open_df, _h, _l, close_df, _v, _t = self._get_panels()
             start_idx = max(70, len(close_df) - lookback_days)
             d_str = str(close_df.index[start_idx].date())
@@ -605,7 +650,7 @@ class InteractiveReplaySession:
         return self.step(1)
 
     def step(self, n_days: int = 1) -> dict:
-        with self._lock:
+        with FileLock(self._lock_path):
             open_df, high_df, low_df, close_df, vol_df, traded_df = self._get_panels()
             fx = self.provider.fetch_fx_hkdcny()
             state = self._load_state()
@@ -671,6 +716,7 @@ class InteractiveReplaySession:
                             portfolio_equity_cny=summary_now.total_equity_cny,
                             fx_hkdcny=fx,
                             vol_df=vol_df.iloc[: idx + 1],
+                            open_df=open_df.iloc[: idx + 1],
                         )
                         regime = plan.market_regime
                         state["pending_orders"] = [
@@ -706,11 +752,11 @@ class InteractiveReplaySession:
         return self.reset(120)
 
     def get_status(self) -> dict:
-        with self._lock:
+        with FileLock(self._lock_path):
             state = self._load_state()
         if not state:
             return self.reset(120)
-        with self._lock:
+        with FileLock(self._lock_path):
             _o, _h, _l, close_df, _v, _t = self._get_panels()
             fx = self.provider.fetch_fx_hkdcny()
             cur_i = min(max(int(state["cursor_idx"]) - 1, int(state["start_idx"])), int(state["max_idx"]))
@@ -730,14 +776,11 @@ class InteractiveReplaySession:
             }
 
     def _load_state(self) -> Optional[dict]:
-        if self.state_file.exists():
-            with open(self.state_file, "r", encoding="utf-8") as f:
-                return json.load(f)
-        return None
+        data = read_json_safe(self.state_file, lambda: None)
+        return data if isinstance(data, dict) else None
 
     def _save_state(self, state: dict) -> None:
-        with open(self.state_file, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
+        atomic_write_json(self.state_file, state)
 
 
 if __name__ == "__main__":

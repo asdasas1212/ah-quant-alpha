@@ -28,6 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from ah_quant.io_guard import FileLock
 from ah_quant.universe import ASSET_BY_SYMBOL, DEFENSIVE_BOND_SYMBOL
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -56,16 +57,28 @@ class RiskGateStatus:
         return asdict(self)
 
 
+def _finite(val: float, default: float = 0.0) -> float:
+    try:
+        fv = float(val)
+        return fv if math.isfinite(fv) else default
+    except (TypeError, ValueError):
+        return default
+
+
 def append_audit_event(event_type: str, payload: dict, log_path: Optional[Path] = None) -> None:
     target = Path(log_path) if log_path else AUDIT_LOG_PATH
     target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.with_suffix(target.suffix + ".lock")
     record = {
         "ts": dt.datetime.now().isoformat(timespec="seconds"),
         "event": event_type,
         **payload,
     }
-    with open(target, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    line = json.dumps(record, ensure_ascii=False) + "\n"
+    with FileLock(lock_path):
+        with open(target, "a", encoding="utf-8") as f:
+            f.write(line)
+            f.flush()
 
 
 class PreTradeRiskGuardian:
@@ -240,13 +253,7 @@ def compute_portfolio_risk_report(
         allocation, daily_return_pct, max_drawdown_pct, free_cash_cny, total_equity_cny, broker_channel_verified
     )
 
-    rets_df = close_df.pct_change().dropna().iloc[-lookback_days:]
-    valid_items = [
-        a for a in allocation
-        if a.get("chart_symbol") in rets_df.columns and a.get("symbol") != "CASH" and float(a.get("weight_pct", 0.0)) > 0.1
-    ]
-
-    if not valid_items:
+    def _empty_report() -> dict:
         return {
             "lookback_days": lookback_days,
             "ex_ante_vol_pct": 0.0,
@@ -261,67 +268,105 @@ def compute_portfolio_risk_report(
             "gates": [g.to_dict() for g in gates],
         }
 
-    # Aggregate weights by canonical symbol in case two proxies map to same underlying
-    w_by_canon: Dict[str, float] = {}
-    disp_by_canon: Dict[str, str] = {}
-    label_by_canon: Dict[str, str] = {}
-    for a in valid_items:
-        c_sym = a["chart_symbol"]
-        w_by_canon[c_sym] = w_by_canon.get(c_sym, 0.0) + float(a["weight_pct"]) / 100.0
-        label_by_canon[c_sym] = a["symbol"]
-        spec = ASSET_BY_SYMBOL.get(c_sym)
-        disp_by_canon[c_sym] = spec.name if spec else a["name"]
+    if close_df is None or close_df.empty or len(close_df) < 2 or not allocation:
+        return _empty_report()
 
-    syms = list(w_by_canon.keys())
-    w_vec = np.array([w_by_canon[s] for s in syms], dtype=float)
+    # Resolve return series column per holding: prefer actual instrument column (e.g. HKEx proxy `3110.HK` / `3053.HK`)
+    # if present with sufficient observations, falling back to `chart_symbol` canonical series.
+    col_valid_counts = close_df.notna().sum()
+    resolved_items: List[Tuple[str, dict]] = []
+    for a in allocation:
+        sym = str(a.get("symbol") or "")
+        if sym == "CASH" or float(a.get("weight_pct", 0.0)) <= 0.1:
+            continue
+        c_sym = str(a.get("chart_symbol") or sym)
+        if sym in close_df.columns and int(col_valid_counts.get(sym, 0)) >= 5:
+            resolved_items.append((sym, a))
+        elif c_sym in close_df.columns and int(col_valid_counts.get(c_sym, 0)) >= 2:
+            resolved_items.append((c_sym, a))
+
+    if not resolved_items:
+        return _empty_report()
+
+    # Aggregate weights by return series key while preserving actual held instrument ticker & display name
+    w_by_key: Dict[str, float] = {}
+    disp_by_key: Dict[str, str] = {}
+    label_by_key: Dict[str, str] = {}
+    for ret_col, a in resolved_items:
+        w_by_key[ret_col] = w_by_key.get(ret_col, 0.0) + float(a["weight_pct"]) / 100.0
+        label_by_key[ret_col] = str(a["symbol"])
+        raw_name = str(a.get("name") or "").strip()
+        spec = ASSET_BY_SYMBOL.get(ret_col) or ASSET_BY_SYMBOL.get(str(a.get("chart_symbol") or ""))
+        disp_by_key[ret_col] = raw_name if raw_name else (spec.name if spec else str(a["symbol"]))
+
+    syms = list(w_by_key.keys())
+    needed_cols = list(dict.fromkeys(syms + [c for c in ("510300.SH", "02800.HK") if c in close_df.columns]))
+    clean_prices = close_df[needed_cols].ffill().bfill()
+    rets_df = clean_prices.pct_change().replace([np.inf, -np.inf], np.nan).iloc[1:].tail(lookback_days).fillna(0.0)
+    if len(rets_df) < 2:
+        return _empty_report()
+
+    w_vec = np.array([w_by_key[s] for s in syms], dtype=float)
     sub_rets = rets_df[syms]
 
     # Covariance matrix & Ex-Ante Annualized Volatility
-    cov_daily = sub_rets.cov().values
-    port_var_daily = float(w_vec.T @ cov_daily @ w_vec)
+    cov_daily = np.nan_to_num(sub_rets.cov().values, nan=0.0, posinf=0.0, neginf=0.0)
+    if cov_daily.ndim == 0:
+        cov_daily = cov_daily.reshape((1, 1))
+    port_var_daily = _finite(float(w_vec.T @ cov_daily @ w_vec), 0.0)
     port_std_daily = math.sqrt(max(port_var_daily, 0.0))
-    ex_ante_vol_ann = port_std_daily * math.sqrt(250.0)
+    ex_ante_vol_ann = _finite(port_std_daily * math.sqrt(250.0), 0.0)
 
     # Weighted average standalone vol vs portfolio vol -> Diversification Ratio >= 1.0
     asset_stds_ann = np.sqrt(np.maximum(np.diag(cov_daily), 0.0)) * math.sqrt(250.0)
-    weighted_standalone_vol = float(np.sum(w_vec * asset_stds_ann))
-    div_ratio = (weighted_standalone_vol / ex_ante_vol_ann) if ex_ante_vol_ann > 1e-6 else 1.0
+    weighted_standalone_vol = _finite(float(np.sum(w_vec * asset_stds_ann)), 0.0)
+    div_ratio = max(1.0, weighted_standalone_vol / ex_ante_vol_ann) if ex_ante_vol_ann > 1e-6 else 1.0
 
     # Historical Simulation 1-Day VaR & CVaR (Expected Shortfall) on current portfolio weights
     sim_port_daily_rets = sub_rets.values @ w_vec
-    var_95 = float(-np.percentile(sim_port_daily_rets, 5))
-    var_99 = float(-np.percentile(sim_port_daily_rets, 1))
+    var_95 = _finite(float(-np.percentile(sim_port_daily_rets, 5)), 0.0)
+    var_99 = _finite(float(-np.percentile(sim_port_daily_rets, 1)), 0.0)
     tail_losses = sim_port_daily_rets[sim_port_daily_rets <= -var_95]
-    cvar_95 = float(-tail_losses.mean()) if len(tail_losses) > 0 else var_95
+    cvar_95 = _finite(float(-tail_losses.mean()), var_95) if len(tail_losses) > 0 else var_95
 
     var_95 = max(0.0, var_95)
     var_99 = max(0.0, var_99)
     cvar_95 = max(var_95, cvar_95)
 
-    # Portfolio Beta vs 50% 510300.SH + 50% 02800.HK Benchmark
-    bm_rets = 0.5 * rets_df["510300.SH"].values + 0.5 * rets_df["02800.HK"].values
-    bm_var = float(np.var(bm_rets, ddof=1))
-    beta = float(np.cov(sim_port_daily_rets, bm_rets, ddof=1)[0, 1] / bm_var) if bm_var > 1e-9 else 0.0
+    # Portfolio Beta vs 50% 510300.SH + 50% 02800.HK Benchmark (graceful fallback if benchmark cols absent)
+    beta = 0.0
+    if "510300.SH" in rets_df.columns and "02800.HK" in rets_df.columns:
+        bm_rets = 0.5 * rets_df["510300.SH"].values + 0.5 * rets_df["02800.HK"].values
+        bm_var = _finite(float(np.var(bm_rets, ddof=1)), 0.0)
+        if bm_var > 1e-9:
+            beta = _finite(float(np.cov(sim_port_daily_rets, bm_rets, ddof=1)[0, 1] / bm_var), 0.0)
+    elif "510300.SH" in rets_df.columns or "02800.HK" in rets_df.columns:
+        bm_col = "510300.SH" if "510300.SH" in rets_df.columns else "02800.HK"
+        bm_rets = rets_df[bm_col].values
+        bm_var = _finite(float(np.var(bm_rets, ddof=1)), 0.0)
+        if bm_var > 1e-9:
+            beta = _finite(float(np.cov(sim_port_daily_rets, bm_rets, ddof=1)[0, 1] / bm_var), 0.0)
 
-    corr_df = sub_rets.corr().fillna(0.0)
+    corr_df = sub_rets.corr().replace([np.inf, -np.inf], np.nan).fillna(0.0)
     corr_matrix = [
-        [round(float(corr_df.iat[i, j]), 2) for j in range(len(syms))]
+        [1.0 if i == j else round(_finite(float(corr_df.iat[i, j]), 0.0), 2) for j in range(len(syms))]
         for i in range(len(syms))
     ]
 
+    safe_eq = max(0.0, _finite(total_equity_cny, 0.0))
     return {
         "lookback_days": lookback_days,
         "ex_ante_vol_pct": round(ex_ante_vol_ann * 100.0, 2),
         "var_95_1d_pct": round(var_95 * 100.0, 2),
-        "var_95_1d_cny": round(var_95 * total_equity_cny, 2),
+        "var_95_1d_cny": round(var_95 * safe_eq, 2),
         "cvar_95_1d_pct": round(cvar_95 * 100.0, 2),
-        "cvar_95_1d_cny": round(cvar_95 * total_equity_cny, 2),
+        "cvar_95_1d_cny": round(cvar_95 * safe_eq, 2),
         "var_99_1d_pct": round(var_99 * 100.0, 2),
         "beta_to_ah_bench": round(beta, 2),
-        "diversification_ratio": round(div_ratio, 2),
+        "diversification_ratio": round(_finite(div_ratio, 1.0), 2),
         "correlation_matrix": {
-            "labels": [label_by_canon[s] for s in syms],
-            "display_names": [disp_by_canon[s] for s in syms],
+            "labels": [label_by_key[s] for s in syms],
+            "display_names": [disp_by_key[s] for s in syms],
             "matrix": corr_matrix,
         },
         "gates": [g.to_dict() for g in gates],

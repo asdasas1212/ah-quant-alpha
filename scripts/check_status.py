@@ -75,20 +75,67 @@ def main() -> None:
 
     lp = LongPortPaperBroker()
     if lp.is_configured():
-        s = lp.get_account_summary(live_prices, fx)
-        orders = lp.get_orders(fx_hkdcny=fx)
         print("=" * 88)
-        print(f"🏛️  {s.broker_name}")
-        print("=" * 88)
-        print(
-            f"策略分配额度(折合CNY): ¥{s.total_equity_cny:,.2f} (HK${lp.budget_hkd:,.2f}) | "
-            f"当前持仓数: {s.position_count} | 官方在途/预埋委托单: {len(orders)} 笔"
-        )
-        for o in orders:
+        try:
+            s = lp.get_account_summary(live_prices, fx)
+            lp_positions = lp.get_positions(live_prices, fx, sleeve_equity_cny=s.total_equity_cny)
+            orders = lp.get_orders(fx_hkdcny=fx)
+            pending_lp = [o for o in orders if o.get("status") == "PENDING_OPEN"]
+            filled_lp = [
+                o
+                for o in orders
+                if o.get("status") == "FILLED"
+                or (o.get("status") == "PARTIALWITHDRAWAL" and int(o.get("executed_qty", 0)) > 0)
+            ]
+            eq_hkd = s.total_equity_cny / max(fx, 0.5)
+            print(f"🏛️  {s.broker_name}")
+            print("=" * 88)
             print(
-                f"  • [官方单号 #{o['order_id']}] {o['side']:4s} {o['symbol']:8s} ({o['name']}) "
-                f"{o['qty']:6d}股 @ {o['ref_price']:.3f} HKD | 状态: {o.get('raw_status', o['status'])} | {o['reason']}"
+                f"专户总权益: ¥{s.total_equity_cny:,.2f} (HK${eq_hkd:,.2f}) | 初始本金: ¥{s.initial_capital_cny:,.2f} | "
+                f"累计盈亏: ¥{s.total_pnl_cny:+,.2f} ({s.total_return_pct:+.2f}%)"
             )
+            print(
+                f"持仓市值: ¥{s.positions_value_cny:,.2f} | 可用现金: ¥{s.cash_cny:,.2f} | "
+                f"最大回撤: {s.max_drawdown_pct:.2f}% | 当前持仓: {len(lp_positions)} 只 | 在途/待报单: {len(pending_lp)} 笔"
+            )
+            if lp_positions:
+                print("\n[长桥港股代理持仓明细]")
+                print(
+                    f"  {'代码':10s} {'名称':12s} {'持仓股数':>8s} {'可卖股数':>8s} {'成本(HKD)':>10s} "
+                    f"{'现价(HKD)':>10s} {'市值(CNY)':>12s} {'权重%':>7s} {'盈亏%':>8s} {'止损(HKD)':>10s}"
+                )
+                for p in lp_positions:
+                    stop_s = f"{p.stop_price:10.3f}" if p.stop_price > 0 else f"{'--':>10s}"
+                    print(
+                        f"  {p.symbol:10s} {p.name[:12]:12s} {p.total_qty:8d} {p.sellable_qty:8d} "
+                        f"{p.avg_cost:10.3f} {p.market_price:10.3f} ¥{p.market_value_cny:11,.2f} "
+                        f"{p.weight_pct:6.1f}% {p.unrealized_pnl_pct:+7.2f}% {stop_s}"
+                    )
+            else:
+                print("\n[长桥港股代理持仓明细] 暂无已成交持仓")
+
+            if pending_lp:
+                print(f"\n[长桥官方在途/预埋委托单 ({len(pending_lp)} 笔)]")
+                for o in pending_lp:
+                    px_disp = float(o.get("fill_price") or o.get("ref_price") or 0.0)
+                    print(
+                        f"  • {o['side']:4s} {o['symbol']:8s} ({o['name']}) "
+                        f"{int(o['qty']):6d}股 @ {px_disp:.3f} {o.get('currency', 'HKD')} | {o['reason']}"
+                    )
+
+            if filled_lp:
+                print(f"\n[长桥最近已成交记录 (近 {min(6, len(filled_lp))} 笔)]")
+                for o in filled_lp[:6]:
+                    px_disp = float(o.get("fill_price") or o.get("ref_price") or 0.0)
+                    fill_q = int(o.get("executed_qty") or o.get("qty") or 0)
+                    print(
+                        f"  • [{o['trade_date']}] {o['side']:4s} {o['symbol']:8s} ({o['name']}) "
+                        f"{fill_q:6d}股 @ {px_disp:.3f} {o.get('currency', 'HKD')} | {o['reason']}"
+                    )
+        except Exception as exc:
+            print("🏛️  长桥证券官方模拟盘 (LongPort OpenAPI · lb_papertrading)")
+            print("=" * 88)
+            print(f"  ⚠️ 网关暂不可达或网络离线: {exc}")
         print()
 
     print_account_report("walkforward_90d", "近90交易日实盘级走步模拟账本 (20万本金)", live_prices, fx)

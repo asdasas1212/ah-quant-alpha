@@ -917,6 +917,19 @@
       return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
     }
 
+    function escHtml(val) {
+      return String(val === null || val === undefined ? '' : val)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function escJsStr(val) {
+      return escHtml(String(val === null || val === undefined ? '' : val).replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+    }
+
     function showToast(msg) {
       const el = document.getElementById('toast');
       el.textContent = msg;
@@ -1061,7 +1074,9 @@
 
     function stepAsset(delta) {
       if (!universeList.length) return;
-      const idx = universeList.findIndex(u => u.symbol === selectedSymbol);
+      const canonSym = cachedKline && cachedKline.canonical_symbol;
+      let idx = universeList.findIndex(u => u.symbol === selectedSymbol || (canonSym && u.symbol === canonSym));
+      if (idx < 0) idx = 0;
       const nextIdx = (idx + delta + universeList.length) % universeList.length;
       loadKline(universeList[nextIdx].symbol, universeList[nextIdx].symbol);
     }
@@ -1135,8 +1150,9 @@
       const posPct = Math.min(100, (Number(s.positions_value_cny) / totEq) * 100);
       const ordPct = Math.min(100 - posPct, (queuedCny / totEq) * 100);
 
+      const safeFx = Math.max(Number(data.fx_hkdcny || 0.852), 0.5);
       const eqSub = currentAccount === 'longport_paper'
-        ? `折合 HK$${(s.total_equity_cny / data.fx_hkdcny).toLocaleString('zh-CN', {maximumFractionDigits: 0})} 模拟专户`
+        ? `折合 HK$${(Number(s.total_equity_cny || 0) / safeFx).toLocaleString('zh-CN', {maximumFractionDigits: 0})} 模拟专户`
         : `初始本金 ${fmtMoney(s.initial_capital_cny)}`;
 
       document.getElementById('desk-metrics').innerHTML = `
@@ -1186,7 +1202,7 @@
       renderPositionsTable(data.positions || []);
 
       const nonCash = (data.allocation || []).find(a => a.symbol !== 'CASH');
-      const firstSym = (nonCash && nonCash.chart_symbol) || '600036.SH';
+      const firstSym = (nonCash && (nonCash.symbol !== 'CASH' ? nonCash.symbol : nonCash.chart_symbol)) || '600036.SH';
       loadKline(firstSym, (nonCash && nonCash.symbol) || firstSym);
     }
 
@@ -1213,18 +1229,19 @@
       const statusText = alloc[0].status === 'QUEUED_OPEN' ? '开盘预埋目标配比' : '当前实盘资产配比';
       const itemsHtml = alloc.map((item, i) => {
         const color = item.symbol === 'CASH' ? '#475569' : ALLOC_COLORS[i % ALLOC_COLORS.length];
+        const targetK = item.symbol === 'CASH' ? item.chart_symbol : item.symbol;
         return `
-          <div class="alloc-item" data-sym="${item.chart_symbol}" onclick="loadKline('${item.chart_symbol}', '${item.symbol}')">
+          <div class="alloc-item" data-sym="${escHtml(item.chart_symbol)}" data-raw-sym="${escHtml(item.symbol)}" onclick="loadKline('${escJsStr(targetK)}', '${escJsStr(item.symbol)}')">
             <div class="alloc-top">
               <div style="display:flex;align-items:center;gap:7px;min-width:0">
                 <span class="swatch" style="background:${color}"></span>
-                <strong class="mono">${item.symbol}</strong>
-                <span class="ink2" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${item.name}</span>
+                <strong class="mono">${escHtml(item.symbol)}</strong>
+                <span class="ink2" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(item.name)}</span>
               </div>
-              <span class="mono" style="font-weight:600">${item.weight_pct.toFixed(1)}%</span>
+              <span class="mono" style="font-weight:600">${Number(item.weight_pct || 0).toFixed(1)}%</span>
             </div>
             <div class="alloc-bar-track">
-              <div class="alloc-bar-fill" style="width:${Math.min(100, item.weight_pct)}%;background:${color}"></div>
+              <div class="alloc-bar-fill" style="width:${Math.min(100, Math.max(0, Number(item.weight_pct || 0)))}%;background:${color}"></div>
             </div>
           </div>
         `;
@@ -1255,9 +1272,9 @@
         <div class="rgate-box">
           <div style="display:flex;align-items:center;gap:7px;min-width:0">
             <span class="led ${g.passed ? 'open' : 'standby'}" style="background:${g.passed ? 'var(--down)' : 'var(--up)'}"></span>
-            <span style="font-weight:500;white-space:nowrap">${g.name}</span>
+            <span style="font-weight:500;white-space:nowrap">${escHtml(g.name)}</span>
           </div>
-          <span class="mono muted" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${g.detail}</span>
+          <span class="mono muted" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(g.detail)}</span>
         </div>
       `).join('');
 
@@ -1295,17 +1312,18 @@
         cBox.innerHTML = `<div class="muted" style="padding:24px;text-align:center">暂无活跃风险敞口</div>`;
         return;
       }
-      const headCols = labels.map((l, i) => `<th class="mono" title="${names[i] || l}">${l}</th>`).join('');
+      const headCols = labels.map((l, i) => `<th class="mono" title="${escHtml(names[i] || l)}">${escHtml(l)}</th>`).join('');
       const bodyRows = mat.map((row, i) => {
         const cells = row.map((val, j) => {
+          const numVal = Number(val || 0);
           const isDiag = i === j;
-          const alpha = isDiag ? 0.16 : Math.min(0.28, Math.abs(val) * 0.35);
+          const alpha = isDiag ? 0.16 : Math.min(0.28, Math.abs(numVal) * 0.35);
           const bg = isDiag
             ? 'var(--surface-2)'
-            : (val > 0.15 ? `rgba(229, 192, 123, ${alpha})` : (val < -0.05 ? `rgba(16, 185, 129, ${alpha})` : 'transparent'));
-          return `<td class="mono" style="background:${bg};color:${isDiag ? 'var(--ink-3)' : 'var(--ink)'}">${val.toFixed(2)}</td>`;
+            : (numVal > 0.15 ? `rgba(229, 192, 123, ${alpha})` : (numVal < -0.05 ? `rgba(16, 185, 129, ${alpha})` : 'transparent'));
+          return `<td class="mono" style="background:${bg};color:${isDiag ? 'var(--ink-3)' : 'var(--ink)'}">${numVal.toFixed(2)}</td>`;
         }).join('');
-        return `<tr><th class="mono" style="text-align:left">${labels[i]} <span class="muted" style="font-weight:400">${(names[i] || '').slice(0, 7)}</span></th>${cells}</tr>`;
+        return `<tr><th class="mono" style="text-align:left">${escHtml(labels[i])} <span class="muted" style="font-weight:400">${escHtml((names[i] || '').slice(0, 8))}</span></th>${cells}</tr>`;
       }).join('');
 
       cBox.innerHTML = `<table class="corr-table"><thead><tr><th>标的</th>${headCols}</tr></thead><tbody>${bodyRows}</tbody></table>`;
@@ -1314,27 +1332,31 @@
     function renderPositionsTable(positions) {
       const tbody = document.getElementById('tbody-positions');
       if (!positions.length) {
+        const pendingCnt = ((cachedOverview && cachedOverview.orders) || []).filter(o => o.status === 'PENDING_OPEN').length;
+        const emptyMsg = pendingCnt > 0
+          ? `当前账户处于待开盘预埋状态（上方 ${pendingCnt} 笔待报委托将于下个交易日 09:30 开盘自动撮合转为持仓头寸）。`
+          : `当前账户暂无已成交持仓（100% 现金待命，等待下一轮多因子趋势信号触发建仓）。`;
         tbody.innerHTML = `
           <tr>
             <td colspan="11" style="padding:20px;text-align:center;color:var(--ink-3)">
-              当前专户处于开盘前预埋挂单状态（上方 4 笔官方待报单将于下个交易日 09:30 开盘自动撮合转为持仓头寸）；切换顶部「近90交易日走步验证账本」可检视连续持仓头寸与浮盈。
+              ${escHtml(emptyMsg)}
             </td>
           </tr>`;
         return;
       }
       tbody.innerHTML = positions.map(p => `
-        <tr class="clickable" onclick="loadKline('${p.symbol}', '${p.symbol}')">
-          <td><div class="sym-cell"><strong class="mono">${p.symbol}</strong><span class="ink2">${p.name}</span></div></td>
-          <td><span class="chip chip-neutral">${p.market} · ${p.currency}</span></td>
-          <td class="num">${p.total_qty.toLocaleString()}</td>
-          <td class="num">${p.sellable_qty.toLocaleString()} / ${p.t1_frozen_qty > 0 ? '<span class="gold">冻' + p.t1_frozen_qty + '</span>' : '<span class="muted">0</span>'}</td>
-          <td class="num">${p.avg_cost.toFixed(3)}</td>
-          <td class="num">${p.market_price.toFixed(3)}</td>
+        <tr class="clickable" onclick="loadKline('${escJsStr(p.symbol)}', '${escJsStr(p.symbol)}')">
+          <td><div class="sym-cell"><strong class="mono">${escHtml(p.symbol)}</strong><span class="ink2">${escHtml(p.name)}</span></div></td>
+          <td><span class="chip chip-neutral">${escHtml(p.market)} · ${escHtml(p.currency)}</span></td>
+          <td class="num">${Number(p.total_qty || 0).toLocaleString()}</td>
+          <td class="num">${Number(p.sellable_qty || 0).toLocaleString()} / ${p.t1_frozen_qty > 0 ? '<span class="gold">冻' + Number(p.t1_frozen_qty) + '</span>' : '<span class="muted">0</span>'}</td>
+          <td class="num">${Number(p.avg_cost || 0).toFixed(3)}</td>
+          <td class="num">${Number(p.market_price || 0).toFixed(3)}</td>
           <td class="num">${fmtMoney(p.market_value_cny)}</td>
-          <td class="num">${p.weight_pct.toFixed(1)}%</td>
+          <td class="num">${Number(p.weight_pct || 0).toFixed(1)}%</td>
           <td class="num ${pnlClass(p.unrealized_pnl_cny)}">${fmtSignedMoney(p.unrealized_pnl_cny)}</td>
           <td class="num"><span class="chip ${p.unrealized_pnl_pct >= 0 ? 'chip-up' : 'chip-down'}">${fmtPct(p.unrealized_pnl_pct)}</span></td>
-          <td class="num gold">${p.stop_price > 0 ? p.stop_price.toFixed(3) : '--'}</td>
+          <td class="num gold">${p.stop_price > 0 ? Number(p.stop_price).toFixed(3) : '--'}</td>
         </tr>
       `).join('');
     }
@@ -1346,9 +1368,9 @@
         const fullId = m[1];
         const shortId = `#${fullId.slice(0, 4)}…${fullId.slice(-4)}`;
         const cleanRest = r.replace(`官方单号 #${fullId}`, '').replace(/^\s*·\s*/, '');
-        return `<span class="chip chip-neutral oid-copy" onclick="event.stopPropagation();copyText('${fullId}','官方单号 #${fullId}')" title="点击复制完整单号 ${fullId}">${shortId}</span> <span class="ink2" style="margin-left:5px">${cleanRest}</span>`;
+        return `<span class="chip chip-neutral oid-copy" onclick="event.stopPropagation();copyText('${escJsStr(fullId)}','官方单号 #${escJsStr(fullId)}')" title="点击复制完整单号 ${escHtml(fullId)}">${escHtml(shortId)}</span> <span class="ink2" style="margin-left:5px">${escHtml(cleanRest)}</span>`;
       }
-      return `<span class="ink2" title="${r}">${r}</span>`;
+      return `<span class="ink2" title="${escHtml(r)}">${escHtml(r)}</span>`;
     }
 
     function renderOrdersTable(orders) {
@@ -1358,13 +1380,26 @@
         return;
       }
       tbody.innerHTML = orders.map(o => {
-        let stChip = `<span class="chip chip-gold">已成交</span>`;
-        if (o.status === 'PENDING_OPEN') {
-          stChip = `<span class="chip chip-amber">${o.raw_status === 'NotReported' ? '官方待报' : '待开盘'}</span>`;
-        } else if (o.status === 'CANCELED') {
+        const stU = String(o.status || '').toUpperCase();
+        const rawSt = String(o.raw_status || '');
+        const execQ = Number(o.executed_qty || 0);
+        let stChip = `<span class="chip chip-neutral">${escHtml(rawSt || stU || '未知')}</span>`;
+        if (stU === 'FILLED') {
+          stChip = `<span class="chip chip-gold">已成交</span>`;
+        } else if (stU === 'PARTIALWITHDRAWAL') {
+          stChip = execQ > 0
+            ? `<span class="chip chip-gold">部成已撤</span>`
+            : `<span class="chip chip-neutral">已撤单</span>`;
+        } else if (stU === 'PENDING_OPEN') {
+          const isUnrep = rawSt.indexOf('NotReported') !== -1;
+          const lbl = isUnrep ? '官方待报' : (rawSt === 'PartialFilled' ? '部成挂单' : (rawSt ? '已报待成' : '待开盘'));
+          stChip = `<span class="chip chip-amber">${lbl}</span>`;
+        } else if (stU === 'CANCELED') {
           stChip = `<span class="chip chip-neutral">已撤单</span>`;
-        } else if (o.status === 'REJECTED') {
-          stChip = `<span class="chip chip-neutral">未成交</span>`;
+        } else if (stU === 'EXPIRED') {
+          stChip = `<span class="chip chip-neutral">已过期</span>`;
+        } else if (stU === 'REJECTED') {
+          stChip = `<span class="chip chip-neutral">已拒单</span>`;
         }
         const sideChip = o.side === 'BUY'
           ? `<span class="chip chip-up">买入</span>`
@@ -1372,12 +1407,12 @@
         const curPrefix = o.currency === 'HKD' ? 'HK$' : '¥';
         const pxVal = Number(o.fill_price || o.ref_price || 0);
         return `
-          <tr class="clickable" onclick="loadKline('${o.symbol}', '${o.symbol}')">
+          <tr class="clickable" onclick="loadKline('${escJsStr(o.symbol)}', '${escJsStr(o.symbol)}')">
             <td>${stChip}</td>
-            <td class="mono ink2">${o.trade_date}</td>
-            <td><div class="sym-cell"><strong class="mono">${o.symbol}</strong><span class="ink2">${o.name}</span></div></td>
+            <td class="mono ink2">${escHtml(o.trade_date)}</td>
+            <td><div class="sym-cell"><strong class="mono">${escHtml(o.symbol)}</strong><span class="ink2">${escHtml(o.name)}</span></div></td>
             <td>${sideChip}</td>
-            <td class="num">${Number(o.qty).toLocaleString()}</td>
+            <td class="num">${Number(o.qty || 0).toLocaleString()}</td>
             <td class="num">${pxVal > 0 ? curPrefix + pxVal.toFixed(3) : '--'}</td>
             <td class="num ink2">${fmtMoney(o.total_fee_cny)}</td>
             <td class="num ${pnlClass(o.net_cash_delta_cny)}">${fmtSignedMoney(o.net_cash_delta_cny)}</td>
@@ -1394,17 +1429,20 @@
         const res = await fetch('/api/kline/' + encodeURIComponent(symbol) + '?bars=' + klineBars);
         if (!res.ok) return;
         cachedKline = await res.json();
-        selectedSymbol = cachedKline.canonical_symbol;
+        selectedSymbol = cachedKline.requested_symbol || cachedKline.canonical_symbol;
         if (cachedKline.universe_nav && cachedKline.universe_nav.length) {
           universeList = cachedKline.universe_nav;
         }
 
         document.querySelectorAll('.alloc-item').forEach(el => {
-          el.classList.toggle('selected', el.getAttribute('data-sym') === selectedSymbol && el.textContent.indexOf('CASH') === -1);
+          const rawSym = el.getAttribute('data-raw-sym');
+          const cSym = el.getAttribute('data-sym');
+          const matched = rawSym !== 'CASH' && (rawSym === selectedSymbol || cSym === cachedKline.canonical_symbol);
+          el.classList.toggle('selected', Boolean(matched));
         });
 
         const m = cachedKline.meta;
-        const proxyNote = (displayLabel && displayLabel !== cachedKline.canonical_symbol && displayLabel !== 'CASH')
+        const proxyNote = (displayLabel && displayLabel !== m.symbol && displayLabel !== cachedKline.canonical_symbol && displayLabel !== 'CASH')
           ? ` (官方模拟盘映射: ${displayLabel})`
           : '';
         const pinCnt = (cachedKline.trade_markers || []).length;
@@ -1838,8 +1876,8 @@
       `;
       document.getElementById('tbody-replay-pos').innerHTML = data.positions.map(p => `
         <tr>
-          <td class="mono"><strong>${p.symbol}</strong></td><td>${p.name}</td>
-          <td class="num">${p.total_qty.toLocaleString()}</td><td class="num">${p.market_price.toFixed(3)}</td>
+          <td class="mono"><strong>${escHtml(p.symbol)}</strong></td><td>${escHtml(p.name)}</td>
+          <td class="num">${Number(p.total_qty || 0).toLocaleString()}</td><td class="num">${Number(p.market_price || 0).toFixed(3)}</td>
           <td class="num">${fmtMoney(p.market_value_cny)}</td>
           <td class="num ${pnlClass(p.unrealized_pnl_pct)}">${fmtPct(p.unrealized_pnl_pct)}</td>
         </tr>
@@ -1847,10 +1885,10 @@
 
       document.getElementById('tbody-replay-orders').innerHTML = data.recent_orders.slice(0, 10).map(o => `
         <tr>
-          <td class="mono ink2">${o.trade_date}</td><td class="mono"><strong>${o.symbol}</strong></td>
-          <td><span class="chip ${o.side === 'BUY' ? 'chip-up' : 'chip-down'}">${o.side}</span></td>
-          <td class="num">${Number(o.qty).toLocaleString()}</td>
-          <td class="num">${Number(o.fill_price).toFixed(3)}</td>
+          <td class="mono ink2">${escHtml(o.trade_date)}</td><td class="mono"><strong>${escHtml(o.symbol)}</strong></td>
+          <td><span class="chip ${o.side === 'BUY' ? 'chip-up' : 'chip-down'}">${escHtml(o.side)}</span></td>
+          <td class="num">${Number(o.qty || 0).toLocaleString()}</td>
+          <td class="num">${Number(o.fill_price || 0).toFixed(3)}</td>
           <td class="num">${fmtMoney(o.total_fee_cny)}</td>
         </tr>
       `).join('');
@@ -1877,12 +1915,12 @@
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
             <div style="display:flex;align-items:center;gap:8px">
               <span class="led ${item.ready ? 'open' : 'standby'}"></span>
-              <strong style="font-size:13px">${item.broker}</strong>
+              <strong style="font-size:13px">${escHtml(item.broker)}</strong>
             </div>
             <span class="chip ${item.ready ? 'chip-down' : 'chip-neutral'}">${item.ready ? (item.transport_mode ? 'ACTIVE · MOBILE PUSH' : 'CONNECTED · PAPER ONLY') : 'STANDBY'}</span>
           </div>
           <ul class="gateway-list">
-            ${item.setup_guide.map(g => `<li>· ${g.replace(/^\d+\.\s*/, '')}</li>`).join('')}
+            ${(item.setup_guide || []).map(g => `<li>· ${escHtml(String(g).replace(/^\d+\.\s*/, ''))}</li>`).join('')}
           </ul>
         </div>
       `).join('');
@@ -1918,8 +1956,14 @@
     }
 
     function renderDeskNavChart() {
-      if (!cachedOverview || !cachedOverview.nav_history) return;
-      let rows = cachedOverview.nav_history;
+      if (!cachedOverview) return;
+      let rows = cachedOverview.nav_history || [];
+      if (!rows.length) {
+        ['ro-date', 'ro-strat', 'ro-bench', 'ro-alpha', 'ro-dd'].forEach(id => {
+          const el = document.getElementById(id);
+          if (el) { el.textContent = '--'; el.className = id === 'ro-dd' ? 'down' : ''; }
+        });
+      }
       if (navRangeDays > 0 && rows.length > navRangeDays) {
         rows = rows.slice(-navRangeDays);
       }
@@ -1957,8 +2001,21 @@
 
     function drawDualPanePerformanceChart(canvasId, labels, seriesList, drawdownValues, opts = {}) {
       const canvas = document.getElementById(canvasId);
-      if (!canvas || !labels || !labels.length) return;
+      if (!canvas) return;
       const tipEl = opts.tooltipId ? document.getElementById(opts.tooltipId) : null;
+      if (!labels || !labels.length) {
+        const { ctx, W, H } = setupRetinaCanvas(canvas);
+        ctx.clearRect(0, 0, W, H);
+        ctx.fillStyle = cssVar('--ink-3');
+        ctx.font = '12px -apple-system, "PingFang SC", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('暂无净值历史快照（待首笔委托撮合后生成逐日净值轨迹）', W / 2, H / 2);
+        if (tipEl) tipEl.style.display = 'none';
+        canvas._repaint = () => drawDualPanePerformanceChart(canvasId, labels, seriesList, drawdownValues, opts);
+        canvas.onmousemove = null;
+        canvas.onmouseleave = null;
+        return;
+      }
 
       let hoverIdx = labels.length - 1;
       let isMouseInside = false;
@@ -2044,13 +2101,26 @@
           ctx.strokeStyle = s.color;
           ctx.lineWidth = s.width || 1.8;
           if (s.dashed) ctx.setLineDash([4, 3]); else ctx.setLineDash([]);
-          ctx.beginPath();
-          s.values.forEach((v, i) => {
-            const x = xOf(i), y = yTop(v);
-            if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-          });
-          ctx.stroke();
-          ctx.setLineDash([]);
+          if (s.values.length === 1) {
+            const ySingle = yTop(s.values[0]);
+            ctx.beginPath();
+            ctx.moveTo(pad.left, ySingle);
+            ctx.lineTo(W - pad.right, ySingle);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = s.color;
+            ctx.beginPath();
+            ctx.arc(xOf(0), ySingle, 4.5, 0, Math.PI * 2);
+            ctx.fill();
+          } else {
+            ctx.beginPath();
+            s.values.forEach((v, i) => {
+              const x = xOf(i), y = yTop(v);
+              if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+            });
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
         });
 
         if (hasDD && botH > 20) {
@@ -2091,9 +2161,12 @@
 
         ctx.fillStyle = cssVar('--ink-3');
         ctx.textAlign = 'center';
-        const ticks = 6;
+        const ticks = Math.min(6, Math.max(1, labels.length - 1));
+        const seenTickIdx = new Set();
         for (let t = 0; t <= ticks; t++) {
-          const idx = Math.round((t / ticks) * (labels.length - 1));
+          const idx = labels.length === 1 ? 0 : Math.round((t / ticks) * (labels.length - 1));
+          if (seenTickIdx.has(idx)) continue;
+          seenTickIdx.add(idx);
           const x = Math.min(W - pad.right - 28, Math.max(pad.left + 28, xOf(idx)));
           ctx.fillText(labels[idx], x, H - 6);
         }
@@ -2123,21 +2196,21 @@
             if (rEl) {
               const items = seriesList.map(s => {
                 const v = s.values[hoverIdx] || 0;
-                return `<span class="readout-kv"><span class="swatch" style="background:${s.color}"></span><span class="readout-k">${s.label}</span><strong class="${pnlClass(v)}">${fmtPct(v)}</strong></span>`;
+                return `<span class="readout-kv"><span class="swatch" style="background:${s.color}"></span><span class="readout-k">${escHtml(s.label)}</span><strong class="${pnlClass(v)}">${fmtPct(v)}</strong></span>`;
               }).join('');
-              rEl.innerHTML = `<span class="readout-kv"><span class="readout-k">日期</span><strong>${labels[hoverIdx]}</strong></span>` + items;
+              rEl.innerHTML = `<span class="readout-kv"><span class="readout-k">日期</span><strong>${escHtml(labels[hoverIdx])}</strong></span>` + items;
             }
           }
 
           if (tipEl && isMouseInside) {
             const lines = seriesList.slice(0, 4).map(s => {
               const v = s.values[hoverIdx] || 0;
-              return `<div style="display:flex;justify-content:space-between;gap:14px"><span style="color:var(--ink-2)">${s.label}</span><strong class="${pnlClass(v)}">${fmtPct(v)}</strong></div>`;
+              return `<div style="display:flex;justify-content:space-between;gap:14px"><span style="color:var(--ink-2)">${escHtml(s.label)}</span><strong class="${pnlClass(v)}">${fmtPct(v)}</strong></div>`;
             }).join('');
             const ddLine = hasDD
               ? `<div style="display:flex;justify-content:space-between;gap:14px;border-top:1px solid var(--border);margin-top:3px;padding-top:3px"><span style="color:var(--ink-3)">水下回撤</span><span class="down">${fmtPct(drawdownValues[hoverIdx])}</span></div>`
               : '';
-            tipEl.innerHTML = `<div style="color:var(--ink-3);margin-bottom:3px">${labels[hoverIdx]}</div>${lines}${ddLine}`;
+            tipEl.innerHTML = `<div style="color:var(--ink-3);margin-bottom:3px">${escHtml(labels[hoverIdx])}</div>${lines}${ddLine}`;
             positionTooltip(tipEl, hx, 18, W);
           } else if (tipEl) {
             tipEl.style.display = 'none';
@@ -2350,8 +2423,11 @@
         ctx.font = '11px "JetBrains Mono", "SF Mono", monospace';
         ctx.fillStyle = cssVar('--ink-3');
         ctx.textAlign = 'center';
+        const seenCandleIdx = new Set();
         for (let t = 0; t <= 5; t++) {
-          const idx = Math.round((t / 5) * (candles.length - 1));
+          const idx = candles.length === 1 ? 0 : Math.round((t / 5) * (candles.length - 1));
+          if (seenCandleIdx.has(idx)) continue;
+          seenCandleIdx.add(idx);
           const x = Math.min(rightEdge - 28, Math.max(pad.left + 28, xCenter(idx)));
           ctx.fillText(candles[idx].date, x, H - 6);
         }
@@ -2369,13 +2445,13 @@
 
           if (tipEl && isMouseInside) {
             const prev = hoverIdx > 0 ? candles[hoverIdx - 1].close : c.open;
-            const chg = ((c.close / prev) - 1) * 100;
+            const chg = prev > 0 ? ((c.close / prev) - 1) * 100 : 0;
             const mk = markerByDate[c.date];
             const mkHtml = mk
-              ? `<div style="margin-top:4px;padding-top:4px;border-top:1px solid var(--border);color:${mk.side==='BUY'?'var(--up)':'var(--down)'}">★ ${mk.source}: ${mk.side} ${mk.qty}股 @ ${mk.price}</div>`
+              ? `<div style="margin-top:4px;padding-top:4px;border-top:1px solid var(--border);color:${mk.side==='BUY'?'var(--up)':'var(--down)'}">★ ${escHtml(mk.source)}: ${escHtml(mk.side)} ${Number(mk.qty || 0)}股 @ ${Number(mk.price || 0)}</div>`
               : '';
             tipEl.innerHTML = `
-              <div style="display:flex;justify-content:space-between;gap:14px;color:var(--ink-3);margin-bottom:2px"><span>${c.date}</span><strong class="${pnlClass(chg)}">${fmtPct(chg)}</strong></div>
+              <div style="display:flex;justify-content:space-between;gap:14px;color:var(--ink-3);margin-bottom:2px"><span>${escHtml(c.date)}</span><strong class="${pnlClass(chg)}">${fmtPct(chg)}</strong></div>
               <div style="display:flex;justify-content:space-between;gap:14px"><span style="color:var(--ink-2)">收盘 / 止损</span><span><strong>${c.close.toFixed(decimals)}</strong> / <span class="up">${c.stop ? c.stop.toFixed(decimals) : '--'}</span></span></div>
               <div style="display:flex;justify-content:space-between;gap:14px"><span style="color:var(--ink-2)">RSI-14</span><span>${c.rsi14.toFixed(1)}</span></div>
               ${mkHtml}

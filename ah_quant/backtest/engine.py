@@ -91,9 +91,9 @@ def simulate_weight_schedule(
 
             port_val = cash_cny + sum(holdings[s] * open_px_cny[s] for s in symbols)
 
-            # 1. Execute SELL legs first (with CN Limit-Down guard & math.ceil on defensive bond cash release)
+            # 1. Execute non-bond SELL legs first (with CN Limit-Down guard)
             for s in symbols:
-                if not traded_df.at[dt, s] or holdings[s] <= 0:
+                if s == DEFENSIVE_BOND_SYMBOL or not traded_df.at[dt, s] or holdings[s] <= 0:
                     continue
                 spec = ASSET_BY_SYMBOL[s]
                 if spec.price_limit_pct is not None and idx_d > 0:
@@ -106,25 +106,14 @@ def simulate_weight_schedule(
                 cur_val = holdings[s] * open_px_cny[s]
                 cur_w = cur_val / port_val if port_val > 0 else 0.0
                 tgt_w = pending_w.get(s, 0.0)
-                should_trim = (
-                    (cur_w - tgt_w > rebalance_band)
-                    or (tgt_w == 0.0 and holdings[s] > 0)
-                    or (s == DEFENSIVE_BOND_SYMBOL and cur_w - tgt_w > 0.01)
-                )
-                if should_trim:
+                if (cur_w - tgt_w > rebalance_band) or (tgt_w == 0.0 and holdings[s] > 0):
                     sell_val_cny = cur_val if tgt_w == 0.0 else max(0.0, cur_val - tgt_w * port_val)
                     one_lot_cny = raw_open[s] * spec.lot_size * fx
-                    if tgt_w == 0.0:
-                        sell_lots = holdings[s] // spec.lot_size
-                    elif s == DEFENSIVE_BOND_SYMBOL:
-                        sell_lots = min(
-                            holdings[s] // spec.lot_size,
-                            int(math.ceil(sell_val_cny / max(one_lot_cny, 1e-6))),
-                        )
-                    else:
-                        sell_lots = min(
-                            holdings[s] // spec.lot_size, int(sell_val_cny // max(one_lot_cny, 1e-6))
-                        )
+                    sell_lots = (
+                        holdings[s] // spec.lot_size
+                        if tgt_w == 0.0
+                        else min(holdings[s] // spec.lot_size, int(sell_val_cny // max(one_lot_cny, 1e-6)))
+                    )
                     sell_qty = sell_lots * spec.lot_size
                     if sell_qty > 0:
                         fee = compute_execution_fees(spec, "SELL", raw_open[s], sell_qty)
@@ -144,19 +133,11 @@ def simulate_weight_schedule(
                             }
                         )
 
-            # 2. Execute non-bond Alpha BUY legs within available cash (with CN Limit-Up guard)
+            # 2. Identify non-bond Alpha BUY candidates (with CN Limit-Up guard)
             buy_reqs = []
             for s in symbols:
                 if s == DEFENSIVE_BOND_SYMBOL or not traded_df.at[dt, s]:
                     continue
-                cur_val = holdings[s] * open_px_cny[s]
-                cur_w = cur_val / port_val if port_val > 0 else 0.0
-                tgt_w = pending_w.get(s, 0.0)
-                if tgt_w - cur_w > rebalance_band:
-                    buy_reqs.append((s, tgt_w * port_val - cur_val))
-
-            buy_reqs.sort(key=lambda x: -x[1])
-            for s, need_cny in buy_reqs:
                 spec = ASSET_BY_SYMBOL[s]
                 if spec.price_limit_pct is not None and idx_d > 0:
                     prev_c = float(close_df.iat[idx_d - 1, close_df.columns.get_loc(s)])
@@ -164,6 +145,59 @@ def simulate_weight_schedule(
                     lim_up = round(prev_c * (1.0 + spec.price_limit_pct) + 1e-9, dec)
                     if raw_open[s] >= lim_up - 1e-6:
                         continue
+                cur_val = holdings[s] * open_px_cny[s]
+                cur_w = cur_val / port_val if port_val > 0 else 0.0
+                tgt_w = pending_w.get(s, 0.0)
+                if tgt_w - cur_w > rebalance_band:
+                    buy_reqs.append((s, tgt_w * port_val - cur_val))
+
+            buy_reqs.sort(key=lambda x: -x[1])
+
+            # 3. Release ONLY exact 511010.SH bond lots needed to fund executable Alpha BUYs (eliminates wash trades!)
+            bond_sold_today = False
+            if buy_reqs and traded_df.at[dt, DEFENSIVE_BOND_SYMBOL] and holdings[DEFENSIVE_BOND_SYMBOL] > 0:
+                total_cash_required = 0.0
+                for s, need_cny in buy_reqs:
+                    spec = ASSET_BY_SYMBOL[s]
+                    fx = fx_hkdcny if spec.currency == "HKD" else 1.0
+                    one_lot_cny = raw_open[s] * spec.lot_size * fx
+                    if one_lot_cny <= 0 or need_cny < one_lot_cny * 0.80:
+                        continue
+                    lots_est = int(need_cny // (one_lot_cny * 1.003)) or 1
+                    fee_est = compute_execution_fees(spec, "BUY", raw_open[s], lots_est * spec.lot_size)
+                    leg_cost = (fee_est.effective_price * lots_est * spec.lot_size + fee_est.total_fee) * fx
+                    total_cash_required += max(leg_cost, min(need_cny, lots_est * one_lot_cny * 1.0031) / 0.996)
+
+                deficit = max(0.0, total_cash_required - cash_cny)
+                if deficit > 0:
+                    b_spec = ASSET_BY_SYMBOL[DEFENSIVE_BOND_SYMBOL]
+                    b_lot_net = raw_open[DEFENSIVE_BOND_SYMBOL] * b_spec.lot_size * 0.9994
+                    sell_b_lots = min(
+                        holdings[DEFENSIVE_BOND_SYMBOL] // b_spec.lot_size,
+                        int(math.ceil(deficit / max(b_lot_net, 1e-6))),
+                    )
+                    sell_b_qty = sell_b_lots * b_spec.lot_size
+                    if sell_b_qty > 0:
+                        fee = compute_execution_fees(b_spec, "SELL", raw_open[DEFENSIVE_BOND_SYMBOL], sell_b_qty)
+                        holdings[DEFENSIVE_BOND_SYMBOL] -= sell_b_qty
+                        cash_cny += fee.effective_price * sell_b_qty - fee.total_fee
+                        bond_sold_today = True
+                        trades.append(
+                            {
+                                "date": str(dt.date()),
+                                "symbol": DEFENSIVE_BOND_SYMBOL,
+                                "name": b_spec.name,
+                                "market": b_spec.market,
+                                "side": "SELL",
+                                "qty": sell_b_qty,
+                                "fill_price": fee.effective_price,
+                                "fee_cny": round(fee.total_fee, 2),
+                            }
+                        )
+
+            # 4. Execute non-bond Alpha BUYs within settled cash
+            for s, need_cny in buy_reqs:
+                spec = ASSET_BY_SYMBOL[s]
                 fx = fx_hkdcny if spec.currency == "HKD" else 1.0
                 budget = min(need_cny, cash_cny * 0.996)
                 one_lot_cny = raw_open[s] * spec.lot_size * fx
@@ -193,8 +227,8 @@ def simulate_weight_schedule(
                         }
                     )
 
-            # 3. Park residual idle cash (>= 1 bond lot) into Treasury Bond ETF 511010.SH
-            if traded_df.at[dt, DEFENSIVE_BOND_SYMBOL]:
+            # 5. Park residual idle cash (>= 1 bond lot) into 511010.SH ONLY if bonds were not sold today
+            if (not bond_sold_today) and traded_df.at[dt, DEFENSIVE_BOND_SYMBOL]:
                 b_spec = ASSET_BY_SYMBOL[DEFENSIVE_BOND_SYMBOL]
                 b_lot_cny = raw_open[DEFENSIVE_BOND_SYMBOL] * b_spec.lot_size
                 if b_lot_cny > 0 and cash_cny * 0.985 >= b_lot_cny * 1.003:
@@ -366,7 +400,7 @@ def run_full_empirical_suite(output_dir: Path | None = None, initial_capital_cny
 
     alpha_strat = AHStructuralAlphaStrategy(StrategyConfig())
     candidates = [
-        ("AH_Structural_Alpha", "A+H结构化多因子量价+宽度缩放+ATR吊灯止损 (v2主策略)", alpha_strat.generate_historical_weights(high_df, low_df, close_df, reference_capital_cny=initial_capital_cny, fx_hkdcny=fx, vol_df=vol_df)),
+        ("AH_Structural_Alpha", "A+H结构化多因子量价+GKYZ协方差控仓+ATR吊灯止损 (v2.1主策略)", alpha_strat.generate_historical_weights(high_df, low_df, close_df, reference_capital_cny=initial_capital_cny, fx_hkdcny=fx, vol_df=vol_df, open_df=open_df)),
         ("Benchmark_50CN_50HK", "50%沪深300ETF + 50%盈富基金 (A+H双市场基准)", _baseline_50_50(close_df)),
         ("Pure_CS_Momentum", "纯截面20日动量Top4轮动 (无风控/无行业上限)", _baseline_pure_momentum(close_df)),
         ("Donchian_Turtle", "20日唐奇安突破 + 逆波动加权 (海龟改良)", _baseline_donchian(high_df, low_df, close_df)),

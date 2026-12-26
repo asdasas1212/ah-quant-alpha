@@ -17,6 +17,7 @@ import math
 from dataclasses import dataclass, asdict
 from typing import Dict, List, Optional
 
+import numpy as np
 import pandas as pd
 
 from ah_quant.strategy.factors import (
@@ -108,12 +109,13 @@ class AHStructuralAlphaStrategy:
         reference_capital_cny: float = 200_000.0,
         fx_hkdcny: float = 0.88,
         vol_df: Optional[pd.DataFrame] = None,
+        open_df: Optional[pd.DataFrame] = None,
     ) -> pd.DataFrame:
         """
         Generate causal daily target weights matrix `W[t, symbol]` computed strictly
         at Day `t` close (to be executed at Day `t+1` open).
         """
-        panels = compute_factor_panels(high_df, low_df, close_df, vol_df=vol_df)
+        panels = compute_factor_panels(high_df, low_df, close_df, vol_df=vol_df, open_df=open_df)
         daily_rets = close_df.pct_change().fillna(0.0)
         candidates = [s for s in close_df.columns if ASSET_BY_SYMBOL[s].category != "BOND"]
         equity_syms = [s for s in candidates if ASSET_BY_SYMBOL[s].category != "GOLD"]
@@ -158,7 +160,7 @@ class AHStructuralAlphaStrategy:
             if i % self.cfg.rebalance_interval_days == 0 or stopped:
                 above20 = sum(1 for s in equity_syms if float(close_df.at[dt, s]) >= float(panels["ma20"].at[dt, s])) / len(equity_syms)
                 above50 = sum(1 for s in equity_syms if float(close_df.at[dt, s]) >= float(panels["ma50"].at[dt, s])) / len(equity_syms)
-                breadth = 0.5 * above20 + 0.5 * above50
+                breadth = 0.65 * above20 + 0.35 * above50
                 b_mult, risk_cap = self._breadth_risk_budget(breadth)
 
                 scores: Dict[str, float] = {}
@@ -220,9 +222,21 @@ class AHStructuralAlphaStrategy:
                 if selected:
                     slot_cap = 1.0 / self.cfg.top_k
                     for s in selected:
-                        v = max(float(panels["vol20"].at[dt, s]), 0.10)
+                        v = max(float(panels["size_vol20"].at[dt, s]), 0.10)
                         vol_scale = min(1.25, (self.cfg.target_annual_vol * b_mult) / v)
                         new_alloc[s] = min(self.cfg.max_single_weight, slot_cap * vol_scale)
+
+                    # Ex-ante 40-day Covariance Portfolio Volatility Cap (prevents correlated high-beta crowding)
+                    if len(new_alloc) >= 2:
+                        s_keys = list(new_alloc.keys())
+                        w_vec = np.array([new_alloc[k] for k in s_keys], dtype=float)
+                        cov_40 = daily_rets.iloc[max(0, i - 39) : i + 1][s_keys].cov().fillna(0.0).values
+                        p_vol = math.sqrt(max(0.0, float(w_vec.T @ cov_40 @ w_vec)) * 250.0)
+                        p_cap = self.cfg.target_annual_vol * b_mult
+                        if p_vol > p_cap and p_vol > 1e-6:
+                            sf = p_cap / p_vol
+                            for k in s_keys:
+                                new_alloc[k] *= sf
 
                     # Dynamic 1-lot affordability floor alignment (eliminates 0-share ghost slots)
                     for s in list(new_alloc.keys()):
@@ -265,6 +279,7 @@ class AHStructuralAlphaStrategy:
         vol_df: Optional[pd.DataFrame] = None,
         cooldown_symbols: Optional[set[str]] = None,
         extra_friction_by_symbol: Optional[Dict[str, float]] = None,
+        open_df: Optional[pd.DataFrame] = None,
     ) -> RebalancePlan:
         """
         Compute live target portfolio weights & integer-lot executable orders
@@ -284,6 +299,7 @@ class AHStructuralAlphaStrategy:
             cooldown_symbols=cd_set,
             min_entry_cmf=self.cfg.min_entry_cmf,
             extra_friction_by_symbol=extra_friction_by_symbol,
+            open_df=open_df,
         )
         row_by_sym = {r.symbol: r for r in snapshot.rankings}
         b_mult, risk_cap = self._breadth_risk_budget(snapshot.breadth_composite_pct / 100.0)
@@ -322,9 +338,22 @@ class AHStructuralAlphaStrategy:
         target_weights: Dict[str, float] = {}
         for sym in selected:
             r = row_by_sym[sym]
-            v = max(r.vol20_pct / 100.0, 0.10)
+            eff_v_pct = r.size_vol20_pct if r.size_vol20_pct > 0 else r.vol20_pct
+            v = max(eff_v_pct / 100.0, 0.10)
             vol_scale = min(1.25, (self.cfg.target_annual_vol * b_mult) / v)
             target_weights[sym] = min(self.cfg.max_single_weight, slot_cap * vol_scale)
+
+        if len(target_weights) >= 2 and len(close_df) >= 5:
+            s_keys = list(target_weights.keys())
+            w_vec = np.array([target_weights[k] for k in s_keys], dtype=float)
+            rets_40 = close_df[s_keys].pct_change().fillna(0.0).iloc[-40:]
+            cov_40 = rets_40.cov().fillna(0.0).values
+            p_vol = math.sqrt(max(0.0, float(w_vec.T @ cov_40 @ w_vec)) * 250.0)
+            p_cap = self.cfg.target_annual_vol * b_mult
+            if p_vol > p_cap and p_vol > 1e-6:
+                sf = p_cap / p_vol
+                for k in s_keys:
+                    target_weights[k] *= sf
 
         if not ignore_cn_lot_cap:
             for sym in list(target_weights.keys()):

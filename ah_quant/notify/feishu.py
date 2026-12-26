@@ -24,6 +24,8 @@ from typing import Dict, List, Optional
 import requests
 from dotenv import load_dotenv
 
+from ah_quant.io_guard import FileLock, atomic_write_json, read_json_safe
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_NOTIFY_STATE_PATH = PROJECT_ROOT / "data" / "runtime" / "feishu_notify_state.json"
 
@@ -42,6 +44,7 @@ class FeishuNotifier:
         self.state_path = Path(state_path) if state_path else DEFAULT_NOTIFY_STATE_PATH
         self.env_path = Path(env_path) if env_path else (PROJECT_ROOT / ".env")
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock_path = self.state_path.with_suffix(self.state_path.suffix + ".lock")
 
     def _reload_config(self) -> dict:
         if self.env_path.exists():
@@ -61,13 +64,13 @@ class FeishuNotifier:
             "lark_cli_bin": lark_bin if has_lark_bin else "",
         }
 
-    def _load_state(self) -> dict:
-        if self.state_path.exists():
-            try:
-                return json.loads(self.state_path.read_text(encoding="utf-8"))
-            except Exception:
-                pass
+    @staticmethod
+    def _default_state() -> dict:
         return {"dedup": {}, "notified_fills": [], "notified_submissions": [], "history": []}
+
+    def _load_state(self) -> dict:
+        data = read_json_safe(self.state_path, self._default_state)
+        return data if isinstance(data, dict) else self._default_state()
 
     def _save_state(self, state: dict) -> None:
         cutoff = time.time() - 7 * 86400
@@ -75,7 +78,7 @@ class FeishuNotifier:
         state["notified_fills"] = list(dict.fromkeys(state.get("notified_fills", [])))[-400:]
         state["notified_submissions"] = list(dict.fromkeys(state.get("notified_submissions", [])))[-400:]
         state["history"] = list(state.get("history", []))[-25:]
-        self.state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_json(self.state_path, state)
 
     def check_health(self) -> dict:
         cfg = self._reload_config()
@@ -160,16 +163,17 @@ class FeishuNotifier:
         Never raises exceptions into trading loops.
         """
         cfg = self._reload_config()
-        state = self._load_state()
         now_ts = time.time()
 
         if not cfg["enabled"]:
             return {"ok": False, "skipped": True, "reason": "FEISHU_NOTIFY_ENABLED=false"}
 
-        if dedup_key:
-            prev_ts = float(state.get("dedup", {}).get(dedup_key, 0.0))
-            if (now_ts - prev_ts) < float(cooldown_seconds):
-                return {"ok": True, "skipped": True, "reason": "deduplicated_within_cooldown"}
+        with FileLock(self._lock_path):
+            state = self._load_state()
+            if dedup_key:
+                prev_ts = float(state.get("dedup", {}).get(dedup_key, 0.0))
+                if (now_ts - prev_ts) < float(cooldown_seconds):
+                    return {"ok": True, "skipped": True, "reason": "deduplicated_within_cooldown"}
 
         card = self.build_interactive_card(title=title, markdown_body=markdown_body, level=level, subtitle=subtitle)
         ok = False
@@ -265,9 +269,6 @@ class FeishuNotifier:
                 except Exception as exc2:
                     err_msg = f"{err_msg}; fallback: {exc2}"[:220]
 
-        if ok and dedup_key:
-            state.setdefault("dedup", {})[dedup_key] = now_ts
-
         record = {
             "ts": dt.datetime.now().isoformat(timespec="seconds"),
             "title": title,
@@ -277,8 +278,12 @@ class FeishuNotifier:
             "message_id": msg_id,
             "error": "" if ok else err_msg,
         }
-        state.setdefault("history", []).append(record)
-        self._save_state(state)
+        with FileLock(self._lock_path):
+            latest_state = self._load_state()
+            if ok and dedup_key:
+                latest_state.setdefault("dedup", {})[dedup_key] = now_ts
+            latest_state.setdefault("history", []).append(record)
+            self._save_state(latest_state)
         return record
 
     def notify_orders_submitted(self, orders: List[dict], account_label: str, fx_hkdcny: float = 0.852) -> Optional[dict]:
@@ -322,10 +327,11 @@ class FeishuNotifier:
             cooldown_seconds=60,
         )
         if res.get("ok") or res.get("skipped"):
-            latest_state = self._load_state()
-            merged = list(dict.fromkeys(latest_state.get("notified_submissions", []) + sent_ids))[-400:]
-            latest_state["notified_submissions"] = merged
-            self._save_state(latest_state)
+            with FileLock(self._lock_path):
+                latest_state = self._load_state()
+                merged = list(dict.fromkeys(latest_state.get("notified_submissions", []) + sent_ids))[-400:]
+                latest_state["notified_submissions"] = merged
+                self._save_state(latest_state)
         return res
 
     def detect_and_notify_fills(self, orders: List[dict], account_label: str) -> Optional[dict]:
@@ -369,10 +375,11 @@ class FeishuNotifier:
             level="FILL",
         )
         if res.get("ok") or res.get("skipped"):
-            latest_state = self._load_state()
-            merged = list(dict.fromkeys(latest_state.get("notified_fills", []) + sent_ids))[-400:]
-            latest_state["notified_fills"] = merged
-            self._save_state(latest_state)
+            with FileLock(self._lock_path):
+                latest_state = self._load_state()
+                merged = list(dict.fromkeys(latest_state.get("notified_fills", []) + sent_ids))[-400:]
+                latest_state["notified_fills"] = merged
+                self._save_state(latest_state)
         return res
 
     def notify_order_chased(

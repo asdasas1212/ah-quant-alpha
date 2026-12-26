@@ -387,10 +387,11 @@ class MarketDataProvider:
         today_str = dt.date.today().isoformat()
         if csv_path.exists() and not refresh:
             df = pd.read_csv(csv_path, parse_dates=["date"]).set_index("date").sort_index()
-            if len(df) >= 55:
+            if len(df) > 0:
                 last_dt = str(df.index[-1].date())
                 expected_dt = self.latest_completed_trading_date("HK")
-                if last_dt >= expected_dt or (time.time() - csv_path.stat().st_mtime) < 1800:
+                cache_fresh = (time.time() - csv_path.stat().st_mtime) < 1800
+                if (len(df) >= 55 and last_dt >= expected_dt) or cache_fresh:
                     return df.loc[start_date:today_str]
 
         rows: Dict[str, Tuple[float, float, float, float, float]] = {}

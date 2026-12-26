@@ -429,7 +429,12 @@ class LocalPaperBroker(BasePaperBroker):
                     continue
 
             with self._connect() as conn:
-                conn.execute("DELETE FROM orders WHERE order_id = ?", (row["order_id"],))
+                cur = conn.execute(
+                    "DELETE FROM orders WHERE order_id = ? AND status = 'PENDING_OPEN'",
+                    (row["order_id"],),
+                )
+                if cur.rowcount == 0:
+                    continue
             filled = self.place_order(
                 symbol=sym,
                 side=row["side"],
@@ -444,6 +449,8 @@ class LocalPaperBroker(BasePaperBroker):
                 is_market_open=True,
                 allow_cash_scale_down=(row["side"] == "BUY"),
             )
+            if filled.side == "SELL" and filled.status != "FILLED":
+                has_unfilled_sell = True
             executed.append(filled)
         return executed
 

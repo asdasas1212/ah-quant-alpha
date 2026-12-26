@@ -23,10 +23,12 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Dict, Optional
 
+from ah_quant.io_guard import FileLock, atomic_write_json, read_json_safe
 from ah_quant.universe import get_exchange_tick_size, quantize_tick_price
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_CHASE_STATE_PATH = PROJECT_ROOT / "data" / "runtime" / "order_chase_state.json"
+HK_TZ = dt.timezone(dt.timedelta(hours=8))
 
 # Only chase orders resting on the live exchange book during continuous auction.
 # Never chase pre-open `NotReported` or in-flight `PendingReplace` / `WaitToReplace`.
@@ -172,20 +174,16 @@ class OrderChaseTracker:
     def __init__(self, state_path: Optional[Path] = None):
         self.state_path = Path(state_path) if state_path else DEFAULT_CHASE_STATE_PATH
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock_path = self.state_path.with_suffix(self.state_path.suffix + ".lock")
 
     def _load(self) -> Dict[str, dict]:
-        if self.state_path.exists():
-            try:
-                return json.loads(self.state_path.read_text(encoding="utf-8"))
-            except Exception:
-                return {}
-        return {}
+        return read_json_safe(self.state_path, dict)
 
     def _save(self, data: Dict[str, dict]) -> None:
         # Prune entries older than 3 days to keep runtime JSON compact
         cutoff = time.time() - 3 * 86400
         cleaned = {k: v for k, v in data.items() if float(v.get("last_action_ts", 0)) >= cutoff}
-        self.state_path.write_text(json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_json(self.state_path, cleaned)
 
     def register_order(
         self,
@@ -198,23 +196,40 @@ class OrderChaseTracker:
         is_urgent_stop: bool = False,
         now_ts: Optional[float] = None,
         attempts: int = 0,
+        qty: int = 0,
+        trade_date: str = "",
     ) -> None:
         ts = float(now_ts) if now_ts is not None else time.time()
-        state = self._load()
-        state[str(order_id)] = {
-            "order_id": str(order_id),
-            "symbol": symbol,
-            "side": side.upper(),
-            "asset_type": asset_type.upper(),
-            "ref_price": float(ref_price),
-            "submitted_price": float(submitted_price),
-            "is_urgent_stop": bool(is_urgent_stop),
-            "first_seen_ts": ts,
-            "last_action_ts": ts,
-            "attempts": int(attempts),
-            "updated_at": dt.datetime.fromtimestamp(ts).isoformat(timespec="seconds"),
-        }
-        self._save(state)
+        with FileLock(self._lock_path):
+            state = self._load()
+            state[str(order_id)] = {
+                "order_id": str(order_id),
+                "symbol": symbol,
+                "side": side.upper(),
+                "asset_type": asset_type.upper(),
+                "qty": int(qty),
+                "trade_date": str(trade_date),
+                "ref_price": float(ref_price),
+                "submitted_price": float(submitted_price),
+                "is_urgent_stop": bool(is_urgent_stop),
+                "first_seen_ts": ts,
+                "last_action_ts": ts,
+                "attempts": int(attempts),
+                "updated_at": dt.datetime.fromtimestamp(ts, tz=HK_TZ).isoformat(timespec="seconds"),
+            }
+            self._save(state)
+
+    def get_recent_inflight_orders(self, max_age_seconds: float = 20.0, now_ts: Optional[float] = None) -> Dict[str, dict]:
+        """Return orders submitted within `max_age_seconds` to guard against broker REST indexing lag."""
+        ts = float(now_ts) if now_ts is not None else time.time()
+        with FileLock(self._lock_path):
+            state = self._load()
+        out: Dict[str, dict] = {}
+        for oid, item in state.items():
+            age = ts - float(item.get("first_seen_ts", 0.0))
+            if 0.0 <= age <= float(max_age_seconds):
+                out[str(oid)] = dict(item)
+        return out
 
     def get_entry(
         self,
@@ -228,35 +243,39 @@ class OrderChaseTracker:
         now_ts: Optional[float] = None,
     ) -> dict:
         ts = float(now_ts) if now_ts is not None else time.time()
-        state = self._load()
         oid = str(order_id)
-        if oid in state:
-            return state[oid]
+        with FileLock(self._lock_path):
+            state = self._load()
+            if oid in state:
+                return state[oid]
 
-        parsed_ts = ts
-        if submitted_at_str:
-            try:
-                clean_s = submitted_at_str[:19].replace(" ", "T")
-                parsed_ts = dt.datetime.fromisoformat(clean_s).timestamp()
-            except Exception:
-                parsed_ts = ts
+            parsed_ts = ts
+            if submitted_at_str:
+                try:
+                    raw_iso = submitted_at_str.strip().replace(" ", "T").replace("Z", "+00:00")
+                    parsed_dt = dt.datetime.fromisoformat(raw_iso)
+                    if parsed_dt.tzinfo is None:
+                        parsed_dt = parsed_dt.replace(tzinfo=HK_TZ)
+                    parsed_ts = parsed_dt.timestamp()
+                except Exception:
+                    parsed_ts = ts
 
-        entry = {
-            "order_id": oid,
-            "symbol": symbol,
-            "side": side.upper(),
-            "asset_type": asset_type.upper(),
-            "ref_price": float(current_price),
-            "submitted_price": float(current_price),
-            "is_urgent_stop": bool(is_urgent_stop),
-            "first_seen_ts": parsed_ts,
-            "last_action_ts": parsed_ts,
-            "attempts": 0,
-            "updated_at": dt.datetime.fromtimestamp(ts).isoformat(timespec="seconds"),
-        }
-        state[oid] = entry
-        self._save(state)
-        return entry
+            entry = {
+                "order_id": oid,
+                "symbol": symbol,
+                "side": side.upper(),
+                "asset_type": asset_type.upper(),
+                "ref_price": float(current_price),
+                "submitted_price": float(current_price),
+                "is_urgent_stop": bool(is_urgent_stop),
+                "first_seen_ts": parsed_ts,
+                "last_action_ts": parsed_ts,
+                "attempts": 0,
+                "updated_at": dt.datetime.fromtimestamp(ts, tz=HK_TZ).isoformat(timespec="seconds"),
+            }
+            state[oid] = entry
+            self._save(state)
+            return entry
 
     def should_chase(
         self,
@@ -284,20 +303,21 @@ class OrderChaseTracker:
         now_ts: Optional[float] = None,
     ) -> dict:
         ts = float(now_ts) if now_ts is not None else time.time()
-        state = self._load()
-        base = dict(state.get(str(old_order_id), {}))
-        new_attempts = int(base.get("attempts", 0)) + 1
-        updated = {
-            **base,
-            "order_id": str(new_order_id),
-            "parent_order_id": str(old_order_id),
-            "submitted_price": float(new_price),
-            "last_action_ts": ts,
-            "attempts": new_attempts,
-            "updated_at": dt.datetime.fromtimestamp(ts).isoformat(timespec="seconds"),
-        }
-        if str(new_order_id) != str(old_order_id):
-            state.pop(str(old_order_id), None)
-        state[str(new_order_id)] = updated
-        self._save(state)
-        return updated
+        with FileLock(self._lock_path):
+            state = self._load()
+            base = dict(state.get(str(old_order_id), {}))
+            new_attempts = int(base.get("attempts", 0)) + 1
+            updated = {
+                **base,
+                "order_id": str(new_order_id),
+                "parent_order_id": str(old_order_id),
+                "submitted_price": float(new_price),
+                "last_action_ts": ts,
+                "attempts": new_attempts,
+                "updated_at": dt.datetime.fromtimestamp(ts, tz=HK_TZ).isoformat(timespec="seconds"),
+            }
+            if str(new_order_id) != str(old_order_id):
+                state.pop(str(old_order_id), None)
+            state[str(new_order_id)] = updated
+            self._save(state)
+            return updated

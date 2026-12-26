@@ -12,11 +12,21 @@ Setup Steps:
 from __future__ import annotations
 
 import datetime as dt
+import math
 import socket
 from typing import Dict, List, Optional
 
 from ah_quant.broker.base import AccountSummary, BasePaperBroker, OrderRecord, PositionRecord
+from ah_quant.broker.longport_adapter import LP_SYMBOL_META, resolve_lp_instrument
 from ah_quant.universe import ASSET_BY_SYMBOL
+
+
+def _clean_float(val: object, default: float = 0.0) -> float:
+    try:
+        fv = float(val)
+        return fv if math.isfinite(fv) else default
+    except (TypeError, ValueError):
+        return default
 
 
 class FutuPaperBroker(BasePaperBroker):
@@ -55,8 +65,12 @@ class FutuPaperBroker(BasePaperBroker):
 
     @staticmethod
     def _to_futu_code(symbol: str) -> str:
-        # e.g. "510300.SH" -> "SH.510300", "00700.HK" -> "HK.00700"
-        code, exch = symbol.split(".")
+        # e.g. "510300.SH" -> "SH.510300", "00700.HK" / "700.HK" -> "HK.00700"
+        if "." not in symbol:
+            raise ValueError(f"Invalid symbol format for Futu: {symbol}")
+        code, exch = symbol.strip().upper().split(".", 1)
+        if exch == "HK" and code.isdigit():
+            code = code.zfill(5)
         return f"{exch}.{code}"
 
     def _get_ctx(self, market: str):
@@ -73,26 +87,29 @@ class FutuPaperBroker(BasePaperBroker):
             if ret != ft.RET_OK or data.empty:
                 raise RuntimeError(f"Futu accinfo_query failed: {data}")
             row = data.iloc[0]
-            tot_hkd = float(row["total_assets"])
-            cash_hkd = float(row["cash"])
-            mv_hkd = float(row["market_val"])
-            tot_cny = round(tot_hkd * fx_hkdcny, 2)
+            safe_fx = max(_clean_float(fx_hkdcny, 0.852), 0.5)
+            tot_hkd = _clean_float(row.get("total_assets"), 0.0)
+            cash_hkd = _clean_float(row.get("cash"), 0.0)
+            mv_hkd = _clean_float(row.get("market_val"), 0.0)
+            tot_cny = round(tot_hkd * safe_fx, 2)
+            init_cny = round(1_000_000.0 * safe_fx, 2)
+            positions = self.get_positions(live_prices, safe_fx)
             return AccountSummary(
                 account_id="futu_simulate",
                 broker_name="Futu OpenD Official Simulate",
                 as_of_time=dt.datetime.now().isoformat(timespec="seconds"),
-                initial_capital_cny=1_000_000.0,
-                cash_cny=round(cash_hkd * fx_hkdcny, 2),
-                positions_value_cny=round(mv_hkd * fx_hkdcny, 2),
+                initial_capital_cny=init_cny,
+                cash_cny=round(cash_hkd * safe_fx, 2),
+                positions_value_cny=round(mv_hkd * safe_fx, 2),
                 total_equity_cny=tot_cny,
-                total_pnl_cny=round(tot_cny - 1_000_000.0, 2),
-                total_return_pct=round((tot_cny / 1_000_000.0 - 1.0) * 100.0, 2),
+                total_pnl_cny=round(tot_cny - init_cny, 2),
+                total_return_pct=round((tot_cny / init_cny - 1.0) * 100.0, 2) if init_cny > 0 else 0.0,
                 daily_pnl_cny=0.0,
                 daily_return_pct=0.0,
                 max_drawdown_pct=0.0,
                 cumulative_fees_cny=0.0,
-                fx_hkdcny=fx_hkdcny,
-                position_count=0,
+                fx_hkdcny=safe_fx,
+                position_count=len(positions),
                 pending_order_count=0,
             )
         finally:
@@ -100,7 +117,8 @@ class FutuPaperBroker(BasePaperBroker):
 
     def get_positions(self, live_prices: Dict[str, float], fx_hkdcny: float) -> List[PositionRecord]:
         import futu as ft
-        out: List[PositionRecord] = []
+        staged = []
+        tot_mv_cny = 0.0
         for mkt in ("HK", "CN"):
             ctx = self._get_ctx(mkt)
             try:
@@ -108,37 +126,54 @@ class FutuPaperBroker(BasePaperBroker):
                 if ret != ft.RET_OK or df.empty:
                     continue
                 for _, r in df.iterrows():
-                    exch, num = str(r["code"]).split(".")
+                    raw_code = str(r.get("code", ""))
+                    if "." not in raw_code:
+                        continue
+                    exch, num = raw_code.split(".", 1)
                     sym = f"{num}.{exch}"
+                    lp_sym = f"{int(num)}.HK" if (exch == "HK" and num.isdigit()) else sym
                     spec = ASSET_BY_SYMBOL.get(sym)
-                    qty = int(r["qty"])
-                    can_sell = int(r.get("can_sell_qty", qty))
-                    avg_c = float(r["cost_price"])
-                    px = float(r["nominal_price"])
+                    lp_meta = LP_SYMBOL_META.get(lp_sym)
+                    qty = int(round(_clean_float(r.get("qty"), 0.0)))
+                    if qty <= 0:
+                        continue
+                    can_sell = int(round(_clean_float(r.get("can_sell_qty"), float(qty))))
+                    avg_c = _clean_float(r.get("cost_price"), 0.0)
+                    px = _clean_float(r.get("nominal_price"), live_prices.get(sym, avg_c))
                     fx = fx_hkdcny if mkt == "HK" else 1.0
                     mv_cny = qty * px * fx
-                    out.append(
-                        PositionRecord(
-                            symbol=sym,
-                            name=spec.name if spec else str(r["stock_name"]),
-                            market=mkt,
-                            currency="HKD" if mkt == "HK" else "CNY",
-                            total_qty=qty,
-                            sellable_qty=can_sell,
-                            t1_frozen_qty=max(0, qty - can_sell),
-                            avg_cost=avg_c,
-                            market_price=px,
-                            fx_rate=fx,
-                            market_value_cny=round(mv_cny, 2),
-                            unrealized_pnl_cny=round(float(r.get("pl_val", 0.0)) * fx, 2),
-                            unrealized_pnl_pct=round(float(r.get("pl_ratio", 0.0)), 2),
-                            weight_pct=0.0,
-                            stop_price=0.0,
-                            last_buy_date="",
-                        )
-                    )
+                    tot_mv_cny += mv_cny
+                    name_s = spec.name if spec else (lp_meta.name if lp_meta else str(r.get("stock_name") or sym))
+                    pnl_cny = round(_clean_float(r.get("pl_val"), qty * (px - avg_c)) * fx, 2)
+                    pnl_pct = round(_clean_float(r.get("pl_ratio"), ((px / avg_c - 1.0) * 100.0) if avg_c > 0 else 0.0), 2)
+                    staged.append((sym, name_s, mkt, qty, can_sell, avg_c, px, fx, mv_cny, pnl_cny, pnl_pct))
             finally:
                 ctx.close()
+
+        denom_cny = max(tot_mv_cny, 1.0)
+        out: List[PositionRecord] = []
+        for sym, name_s, mkt, qty, can_sell, avg_c, px, fx, mv_cny, pnl_cny, pnl_pct in staged:
+            out.append(
+                PositionRecord(
+                    symbol=sym,
+                    name=name_s,
+                    market=mkt,
+                    currency="HKD" if mkt == "HK" else "CNY",
+                    total_qty=qty,
+                    sellable_qty=max(0, can_sell),
+                    t1_frozen_qty=max(0, qty - max(0, can_sell)),
+                    avg_cost=round(avg_c, 4),
+                    market_price=round(px, 4),
+                    fx_rate=round(fx, 4),
+                    market_value_cny=round(mv_cny, 2),
+                    unrealized_pnl_cny=pnl_cny,
+                    unrealized_pnl_pct=pnl_pct,
+                    weight_pct=round((mv_cny / denom_cny) * 100.0, 2),
+                    stop_price=0.0,
+                    last_buy_date="",
+                )
+            )
+        out.sort(key=lambda x: x.market_value_cny, reverse=True)
         return out
 
     def place_order(
@@ -156,8 +191,17 @@ class FutuPaperBroker(BasePaperBroker):
         is_market_open: bool = True,
     ) -> OrderRecord:
         import futu as ft
-        spec = ASSET_BY_SYMBOL[symbol]
-        ctx = self._get_ctx(spec.market)
+        spec = ASSET_BY_SYMBOL.get(symbol)
+        if spec is not None:
+            mkt = spec.market
+            ccy = spec.currency
+            name_s = spec.name
+        else:
+            proxy = resolve_lp_instrument(symbol)
+            mkt = "HK" if symbol.upper().endswith(".HK") else "CN"
+            ccy = "HKD" if mkt == "HK" else "CNY"
+            name_s = proxy.name
+        ctx = self._get_ctx(mkt)
         try:
             trd_side = ft.TrdSide.BUY if side.upper() == "BUY" else ft.TrdSide.SELL
             ret, data = ctx.place_order(
@@ -171,16 +215,17 @@ class FutuPaperBroker(BasePaperBroker):
             if ret != ft.RET_OK:
                 raise RuntimeError(str(data))
             oid = str(data.iloc[0]["order_id"])
-            fx = fx_hkdcny if spec.currency == "HKD" else 1.0
+            fx = fx_hkdcny if ccy == "HKD" else 1.0
+            delta_cny = round((-1 if side.upper() == "BUY" else 1) * qty * market_price * fx, 2)
             return OrderRecord(
                 order_id=oid,
                 account_id="futu_simulate",
                 trade_date=trade_date,
                 created_at=dt.datetime.now().isoformat(timespec="seconds"),
                 symbol=symbol,
-                name=spec.name,
-                market=spec.market,
-                currency=spec.currency,
+                name=name_s,
+                market=mkt,
+                currency=ccy,
                 side=side.upper(),
                 qty=qty,
                 ref_price=market_price,
@@ -190,7 +235,7 @@ class FutuPaperBroker(BasePaperBroker):
                 exchange_levy=0.0,
                 total_fee_cny=0.0,
                 fx_rate=fx,
-                net_cash_delta_cny=0.0,
+                net_cash_delta_cny=delta_cny,
                 status="SUBMITTED_FUTU_SIM",
                 reason=reason,
             )

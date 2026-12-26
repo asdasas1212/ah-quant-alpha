@@ -43,6 +43,7 @@ class AssetFactorRow:
     composite_score: float
     cmf20: float = 0.0
     ret5_pct: float = 0.0
+    size_vol20_pct: float = 0.0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -107,11 +108,22 @@ def compute_factor_panels(
     low_df: pd.DataFrame,
     close_df: pd.DataFrame,
     vol_df: Optional[pd.DataFrame] = None,
+    open_df: Optional[pd.DataFrame] = None,
 ) -> Dict[str, pd.DataFrame]:
     """Vectorized causal factor computation across full date x symbol matrix."""
     rets = close_df.pct_change()
     vol20 = (rets.rolling(20).std() * math.sqrt(250.0)).clip(lower=0.09)
     vol60 = (rets.rolling(60).std() * math.sqrt(250.0)).clip(lower=0.09)
+    if open_df is not None:
+        prev_c = close_df.shift(1)
+        log_hl = np.log((high_df / low_df.replace(0.0, np.nan)).clip(lower=1.0))
+        log_co = np.log((close_df / open_df.replace(0.0, np.nan)).replace(0.0, np.nan)).fillna(0.0)
+        log_oc = np.log((open_df / prev_c.replace(0.0, np.nan)).replace(0.0, np.nan)).fillna(0.0)
+        gkyz_var = (log_oc ** 2) + (0.5 * (log_hl ** 2) - (2.0 * math.log(2.0) - 1.0) * (log_co ** 2)).clip(lower=0.0)
+        gk20 = np.sqrt(gkyz_var.rolling(20).mean().clip(lower=0.0) * 250.0).fillna(vol20).clip(lower=0.09)
+        size_vol20 = (0.5 * vol20 + 0.5 * gk20).clip(lower=0.09)
+    else:
+        size_vol20 = vol20
     mom5 = close_df.pct_change(5)
     mom10 = close_df.pct_change(10)
     mom20 = close_df.pct_change(20)
@@ -127,6 +139,7 @@ def compute_factor_panels(
 
     return {
         "vol20": vol20,
+        "size_vol20": size_vol20,
         "vol60": vol60,
         "mom5": mom5,
         "mom10": mom10,
@@ -211,18 +224,19 @@ def compute_factor_snapshot(
     cooldown_symbols: Optional[set[str]] = None,
     min_entry_cmf: float = -0.25,
     extra_friction_by_symbol: Optional[Dict[str, float]] = None,
+    open_df: Optional[pd.DataFrame] = None,
 ) -> FactorSnapshot:
     """Build full human-inspectable factor ranking & regime thermometer as of `as_of_idx`."""
     inc = incumbents or set()
     cd_set = cooldown_symbols or set()
     extra_fric = extra_friction_by_symbol or {}
-    panels = compute_factor_panels(high_df, low_df, close_df, vol_df=vol_df)
+    panels = compute_factor_panels(high_df, low_df, close_df, vol_df=vol_df, open_df=open_df)
     dt = close_df.index[as_of_idx]
 
     equity_syms = [s for s in close_df.columns if ASSET_BY_SYMBOL[s].category not in ("BOND", "GOLD")]
     above20 = sum(1 for s in equity_syms if close_df.at[dt, s] >= panels["ma20"].at[dt, s]) / len(equity_syms)
     above50 = sum(1 for s in equity_syms if close_df.at[dt, s] >= panels["ma50"].at[dt, s]) / len(equity_syms)
-    breadth = 0.5 * above20 + 0.5 * above50
+    breadth = 0.65 * above20 + 0.35 * above50
     if breadth >= 0.55:
         regime = "BULL_EXPANSION"
     elif breadth >= 0.25:
@@ -241,6 +255,7 @@ def compute_factor_snapshot(
         r20 = float(panels["mom20"].at[dt, sym])
         r60 = float(panels["mom60"].at[dt, sym])
         v20 = float(panels["vol20"].at[dt, sym])
+        zv20 = float(panels["size_vol20"].at[dt, sym])
         v60 = float(panels["vol60"].at[dt, sym])
         rsi_v = float(panels["rsi14"].at[dt, sym])
         atr_v = float(panels["atr14"].at[dt, sym])
@@ -294,6 +309,7 @@ def compute_factor_snapshot(
                 composite_score=score,
                 cmf20=round(cmf_v, 3) if pd.notna(cmf_v) else 0.0,
                 ret5_pct=round(r5 * 100, 2) if pd.notna(r5) else 0.0,
+                size_vol20_pct=round(zv20 * 100, 2) if pd.notna(zv20) else round(v20 * 100, 2),
             )
         )
 
