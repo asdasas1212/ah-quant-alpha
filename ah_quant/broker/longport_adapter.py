@@ -92,6 +92,15 @@ class LongPortPaperBroker(BasePaperBroker):
 
     def _load_env(self) -> tuple[str, str, str]:
         load_dotenv(PROJECT_ROOT / ".env", override=True)
+        if not os.getenv("HTTPS_PROXY"):
+            import socket
+            proxy_url = os.getenv("LONGPORT_HTTP_PROXY", "http://127.0.0.1:7897")
+            try:
+                with socket.create_connection(("127.0.0.1", 7897), timeout=0.2):
+                    os.environ["HTTPS_PROXY"] = proxy_url
+                    os.environ["HTTP_PROXY"] = proxy_url
+            except OSError:
+                pass
         ak = os.getenv("LONGPORT_APP_KEY", "").strip()
         sk = os.getenv("LONGPORT_APP_SECRET", "").strip()
         tk = os.getenv("LONGPORT_ACCESS_TOKEN", "").strip()
