@@ -288,10 +288,12 @@ class LongPortPaperBroker(BasePaperBroker):
         ctx = self._trade_ctx()
         balances = ctx.account_balance()
         hkd_avail = self.budget_hkd
+        hkd_frozen = 0.0
         if balances:
             for ci in balances[0].cash_infos:
                 if str(ci.currency).upper() == "HKD":
                     hkd_avail = float(ci.available_cash)
+                    hkd_frozen = float(ci.frozen_cash)
                     break
 
         positions = self.get_positions(live_prices, fx_hkdcny)
@@ -300,13 +302,13 @@ class LongPortPaperBroker(BasePaperBroker):
 
         pos_val_cny = round(sum(p.market_value_cny for p in positions), 2)
         unreal_pnl_cny = round(sum(p.unrealized_pnl_cny for p in positions), 2)
-        # Track the HK$1,000,000 HKD dedicated strategy sleeve cleanly in CNY
+        # Total HKD cash in the HK$1,000,000 sleeve includes cash reserved (`frozen_cash`) for open buy orders
         init_cny = round(self.budget_hkd * fx_hkdcny, 2)
-        cash_hkd_sleeve = min(hkd_avail, self.budget_hkd)
-        cash_cny = round(cash_hkd_sleeve * fx_hkdcny, 2)
-        tot_eq_cny = round(init_cny + unreal_pnl_cny, 2) if pos_val_cny > 0 else cash_cny
-        if pos_val_cny > 0:
-            cash_cny = round(max(0.0, tot_eq_cny - pos_val_cny), 2)
+        total_sleeve_hkd_cash = max(0.0, min(self.budget_hkd, hkd_avail + hkd_frozen))
+        tot_eq_cny = round(total_sleeve_hkd_cash * fx_hkdcny + pos_val_cny, 2) if (pos_val_cny > 0 or hkd_frozen > 0) else init_cny
+        if pos_val_cny == 0:
+            tot_eq_cny = init_cny
+        free_cash_cny = round(max(0.0, hkd_avail) * fx_hkdcny, 2)
         tot_ret = round((tot_eq_cny / init_cny - 1.0) * 100.0, 2) if init_cny > 0 else 0.0
 
         return AccountSummary(
@@ -314,7 +316,7 @@ class LongPortPaperBroker(BasePaperBroker):
             broker_name="长桥证券官方模拟盘 (LongPort OpenAPI · lb_papertrading)",
             as_of_time=dt.datetime.now().isoformat(timespec="seconds"),
             initial_capital_cny=init_cny,
-            cash_cny=cash_cny,
+            cash_cny=free_cash_cny,
             positions_value_cny=pos_val_cny,
             total_equity_cny=tot_eq_cny,
             total_pnl_cny=round(tot_eq_cny - init_cny, 2),
