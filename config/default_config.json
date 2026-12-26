@@ -3,6 +3,8 @@
   "initial_capital_cny": 200000.0,
   "broker_mode": "longport",
   "longport_budget_cny": 200000.0,
+  "enable_hf_t0_engine": true,
+  "longport_hf_budget_cny": 200000.0,
   "dashboard_host": "127.0.0.1",
   "dashboard_port": 8688,
   "poll_interval_seconds": 30,

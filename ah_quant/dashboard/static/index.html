@@ -465,7 +465,7 @@
       </div>
       <span class="brand-name">AH-QUANT</span>
       <span class="brand-sep"></span>
-      <span class="brand-sub">A+H Structural Multi-Factor Alpha</span>
+      <span class="brand-sub">Dual-Engine · Structural Swing + Intraday Bi-Directional T+0</span>
     </div>
 
     <nav class="nav-tabs">
@@ -519,15 +519,26 @@
     <section id="view-desk" class="view-pane active">
       <div class="context-bar">
         <div class="seg-control">
+          <button id="seg-dual" class="seg-option" onclick="selectAccount('dual_combined')">
+            <span class="led open"></span>
+            <span>双引擎联合总账 (A+B)</span>
+          </button>
           <button id="seg-lp" class="seg-option active" onclick="selectAccount('longport_paper')">
             <span class="led open"></span>
-            <span>长桥官方模拟盘 · lb_papertrading</span>
+            <span>长桥 · 中低频主引擎 (A)</span>
+          </button>
+          <button id="seg-lphf" class="seg-option" onclick="selectAccount('longport_hf_paper')">
+            <span class="led open"></span>
+            <span>长桥 · 高频多空T+0 (B)</span>
+          </button>
+          <button id="seg-hfwf" class="seg-option" onclick="selectAccount('hf_walkforward_90d')">
+            <span>高频T+0近90日走步</span>
           </button>
           <button id="seg-wf" class="seg-option" onclick="selectAccount('walkforward_90d')">
-            <span>近90交易日走步验证账本</span>
+            <span>中低频近90日走步</span>
           </button>
           <button id="seg-live" class="seg-option" onclick="selectAccount('live_paper')">
-            <span>本地20万基准账本</span>
+            <span>本地20万基准</span>
           </button>
         </div>
         <div class="context-meta">
@@ -702,6 +713,60 @@
       <div class="panel">
         <div class="panel-head">
           <div>
+            <div class="panel-title">双引擎并行协同实证：中低频多因子主策略 (Engine A) + 高频免税多空双向 T+0 涡轮 (Engine B)</div>
+            <div class="panel-subtitle" id="hf-dual-subtitle">基于 34 万根真实 5 分钟 K 线实证 · 双引擎日收益相关性仅 +0.339 · 20万单账户闲置资金动态协同 3 年总收益跃升至 +107.90% (2026熊市 +18.30%)</div>
+          </div>
+        </div>
+        <div class="chart-readout mono" id="hf-research-readout"></div>
+        <div class="canvas-box">
+          <canvas id="canvas-hf-dual" class="retina-canvas" style="height:310px"></canvas>
+          <div id="tip-hf-dual" class="chart-tooltip"></div>
+        </div>
+        <div class="table-scroll" style="margin-top:14px">
+          <table class="quant-table">
+            <thead>
+              <tr>
+                <th>双引擎与子引擎架构</th>
+                <th>调仓与盯盘频率</th>
+                <th class="num">三年收益</th>
+                <th class="num">年化</th>
+                <th class="num">夏普</th>
+                <th class="num">索提诺</th>
+                <th class="num">最大回撤</th>
+                <th class="num">样本内夏普</th>
+                <th class="num">样本外夏普</th>
+                <th class="num">2024年</th>
+                <th class="num">2025年</th>
+                <th class="num">2026年 (熊市)</th>
+                <th class="num">笔数</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-hf-dual"></tbody>
+          </table>
+        </div>
+        <div class="table-scroll" style="margin-top:14px">
+          <table class="quant-table">
+            <thead>
+              <tr>
+                <th>近三年 (2024-2026) 五大日内高频 / T+0 策略家族 5 分钟级微观结构淘汰赛</th>
+                <th>信号周期</th>
+                <th class="num">三年净收益</th>
+                <th class="num">夏普</th>
+                <th class="num">样本外夏普</th>
+                <th class="num">最大回撤</th>
+                <th class="num">2026熊市</th>
+                <th class="num">笔数</th>
+                <th>实证裁决与微观结构归因</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-hf-tourney"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
             <div class="panel-title">2024.01 – 2026.12 近三年 A股+港股 六大策略家族实证净值对比</div>
             <div class="panel-subtitle">初始本金 ¥200,000 整手次日开盘价撮合 · 虚线右侧 (2025-07-01 起) 为 1.5 年严格样本外盲测期</div>
           </div>
@@ -798,6 +863,37 @@
 
     <!-- ==================== VIEW 3: MULTI-FACTOR SCREENER ==================== -->
     <section id="view-screener" class="view-pane">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">Engine B · 港股免印花税多空双向高频 T+0 涡轮引擎实时小时级雷达 (4 大正交宏观轴 · 零标的冲突)</div>
+            <div class="panel-subtitle" id="hf-screener-subtitle">每 3 交易小时动态轮动 + 30 秒级盘中 T+0 吊灯止损 · 点击任意一行跳转检视 K 线结构</div>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="quant-table">
+            <thead>
+              <tr>
+                <th>序</th>
+                <th>入选状态</th>
+                <th>高频T+0标的</th>
+                <th>正交宏观轴 · 方向</th>
+                <th class="num">小时涡轮分</th>
+                <th class="num">最新价(HKD)</th>
+                <th class="num">EMA90 / EMA180</th>
+                <th class="num">36h动量</th>
+                <th class="num">90h动量</th>
+                <th class="num">GKYZ年化波动</th>
+                <th class="num">效率 ER90</th>
+                <th class="num">资金流 CMF60</th>
+                <th class="num">T+0吊灯止损</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-hf-signals"></tbody>
+          </table>
+        </div>
+      </div>
+
       <div class="panel">
         <div class="panel-head">
           <div>
@@ -904,6 +1000,7 @@
     let klineBars = 120;
     let cachedOverview = null;
     let cachedResearch = null;
+    let cachedHfResearch = null;
     let cachedKline = null;
     let cachedReplay = null;
     let universeList = [];
@@ -1052,9 +1149,18 @@
 
     function selectAccount(accId) {
       currentAccount = accId;
-      document.getElementById('seg-lp').classList.toggle('active', accId === 'longport_paper');
-      document.getElementById('seg-wf').classList.toggle('active', accId === 'walkforward_90d');
-      document.getElementById('seg-live').classList.toggle('active', accId === 'live_paper');
+      const mapIds = {
+        dual_combined: 'seg-dual',
+        longport_paper: 'seg-lp',
+        longport_hf_paper: 'seg-lphf',
+        hf_walkforward_90d: 'seg-hfwf',
+        walkforward_90d: 'seg-wf',
+        live_paper: 'seg-live'
+      };
+      Object.entries(mapIds).forEach(([k, id]) => {
+        const el = document.getElementById(id);
+        if (el) el.classList.toggle('active', accId === k);
+      });
       loadOverview();
     }
 
@@ -1135,12 +1241,16 @@
       document.getElementById('lbl-fx').textContent = Number(data.fx_hkdcny).toFixed(4);
       updateSessionCountdown();
 
-      const regime = (data.heartbeat && data.heartbeat.market_regime) || 'STRUCTURAL_ROTATION';
+      const isHfView = currentAccount === 'longport_hf_paper' || currentAccount === 'hf_walkforward_90d';
+      const regime = isHfView
+        ? ((data.heartbeat && data.heartbeat.hf_market_regime) || 'HF_GLOBAL_BULL_TURBO')
+        : ((data.heartbeat && data.heartbeat.market_regime) || 'STRUCTURAL_ROTATION');
       document.getElementById('tag-regime').textContent = 'REGIME · ' + regime;
+      const isOfficialLp = ['dual_combined', 'longport_paper', 'longport_hf_paper'].includes(currentAccount);
       document.getElementById('tag-broker-channel').textContent =
-        currentAccount === 'longport_paper'
+        isOfficialLp
           ? 'CHANNEL · lb_papertrading (OFFICIAL)'
-          : 'ENGINE · LOCAL SQLITE T+1 SIMULATOR';
+          : 'ENGINE · LOCAL SQLITE T+1 / T+0 SIMULATOR';
 
       const s = data.summary;
       const queuedCny = (data.orders || [])
@@ -1151,7 +1261,7 @@
       const ordPct = Math.min(100 - posPct, (queuedCny / totEq) * 100);
 
       const safeFx = Math.max(Number(data.fx_hkdcny || 0.852), 0.5);
-      const eqSub = currentAccount === 'longport_paper'
+      const eqSub = isOfficialLp
         ? `折合 HK$${(Number(s.total_equity_cny || 0) / safeFx).toLocaleString('zh-CN', {maximumFractionDigits: 0})} 模拟专户`
         : `初始本金 ${fmtMoney(s.initial_capital_cny)}`;
 
@@ -1611,6 +1721,93 @@
         const yTot = yrTotals[yr] || 0;
         return `<tr><td class="mono"><strong>${yr}</strong></td>${cells}<td class="num ${pnlClass(yTot)}"><strong>${fmtPct(yTot)}</strong></td></tr>`;
       }).join('');
+
+      loadHfResearch();
+    }
+
+    async function loadHfResearch() {
+      if (!cachedHfResearch) {
+        const res = await fetch('/api/hf_research');
+        cachedHfResearch = await res.json();
+      }
+      const hf = cachedHfResearch;
+      if (!hf || !hf.models) return;
+
+      document.getElementById('hf-dual-subtitle').textContent =
+        `基于 2024.01–2026.12 约 34 万根真实 5 分钟 K 线盲测 · Engine A 与 Engine B 日收益相关性 ${hf.engine_a_b_daily_correlation >= 0 ? '+' : ''}${hf.engine_a_b_daily_correlation} · 平均复用闲置防守仓位 ${hf.avg_idle_cash_deployed_pct}%`;
+
+      const hfPalette = {
+        'Dual_Cooperative_20w': cssVar('--gold'),
+        'Dual_50_50_Parallel': '#34d399',
+        'Engine_A_Structural_v21': '#818cf8',
+        'Engine_B_HF_BiDir_T0': '#38bdf8'
+      };
+      const hfShort = {
+        'Dual_Cooperative_20w': '双引擎协同(20w)',
+        'Dual_50_50_Parallel': '双专户并行(50/50)',
+        'Engine_A_Structural_v21': 'Engine A 中低频',
+        'Engine_B_HF_BiDir_T0': 'Engine B 高频T+0'
+      };
+      const coopVals = hf.curves['Dual_Cooperative_20w'] || [];
+      let pk = 0;
+      const coopDd = coopVals.map(v => {
+        if (v > pk) pk = v;
+        return pk > 0 ? Number((((v / pk) - 1) * 100).toFixed(2)) : 0;
+      });
+      const hfSeries = hf.models.map(m => ({
+        id: m.id,
+        label: hfShort[m.id] || m.id,
+        color: hfPalette[m.id] || '#94a3b8',
+        width: m.id === 'Dual_Cooperative_20w' ? 2.5 : 1.55,
+        fill: m.id === 'Dual_Cooperative_20w',
+        values: (hf.curves[m.id] || []).map(v => (v - 1.0) * 100.0)
+      }));
+      const oosIdx = (hf.dates || []).findIndex(d => d >= '2025-07-01');
+      drawDualPanePerformanceChart(
+        'canvas-hf-dual',
+        hf.dates || [],
+        hfSeries,
+        coopDd,
+        { oosIdx, readoutId: 'hf-research-readout', tooltipId: 'tip-hf-dual' }
+      );
+
+      document.getElementById('tbody-hf-dual').innerHTML = hf.models.map(m => {
+        const f = m.full_3yr;
+        const isM = m.in_sample_24_25H1;
+        const oosM = m.out_of_sample_25H2_26;
+        const hi = m.id === 'Dual_Cooperative_20w';
+        return `
+          <tr class="${hi ? 'row-highlight' : ''}">
+            <td><div style="display:flex;align-items:center;gap:8px"><span class="swatch" style="background:${hfPalette[m.id]}"></span><strong>${escHtml(m.name)}</strong></div></td>
+            <td><span class="chip chip-neutral">${escHtml(m.frequency)}</span></td>
+            <td class="num ${pnlClass(f.total_return_pct)}"><strong>${fmtPct(f.total_return_pct)}</strong></td>
+            <td class="num ${pnlClass(f.cagr_pct)}">${fmtPct(f.cagr_pct)}</td>
+            <td class="num"><strong>${Number(f.sharpe).toFixed(3)}</strong></td>
+            <td class="num">${Number(f.sortino).toFixed(3)}</td>
+            <td class="num down">${fmtPct(f.max_drawdown_pct)}</td>
+            <td class="num ink2">${Number(isM.sharpe).toFixed(3)}</td>
+            <td class="num ${pnlClass(oosM.sharpe)}"><strong>${Number(oosM.sharpe).toFixed(3)}</strong></td>
+            <td class="num ${pnlClass(m.year_2024_pct)}">${fmtPct(m.year_2024_pct)}</td>
+            <td class="num ${pnlClass(m.year_2025_pct)}">${fmtPct(m.year_2025_pct)}</td>
+            <td class="num ${pnlClass(m.year_2026_pct)}"><strong>${fmtPct(m.year_2026_pct)}</strong></td>
+            <td class="num ink2">${Number(m.trade_count_3yr)}</td>
+          </tr>
+        `;
+      }).join('');
+
+      document.getElementById('tbody-hf-tourney').innerHTML = (hf.microstructure_tournament || []).map((t, idx) => `
+        <tr class="${idx === 0 ? 'row-highlight' : ''}">
+          <td><strong>${escHtml(t.name)}</strong></td>
+          <td class="mono ink2">${escHtml(t.horizon)}</td>
+          <td class="num ${pnlClass(t.total_return_pct)}"><strong>${fmtPct(t.total_return_pct)}</strong></td>
+          <td class="num">${Number(t.sharpe).toFixed(3)}</td>
+          <td class="num ${pnlClass(t.oos_sharpe)}">${Number(t.oos_sharpe).toFixed(3)}</td>
+          <td class="num down">${fmtPct(t.max_drawdown_pct)}</td>
+          <td class="num ${pnlClass(t.year_2026_pct)}">${fmtPct(t.year_2026_pct)}</td>
+          <td class="num ink2">${Number(t.trades_3yr)}</td>
+          <td><span class="chip ${idx === 0 ? 'chip-gold' : 'chip-neutral'}">${escHtml(t.verdict)}</span></td>
+        </tr>
+      `).join('');
     }
 
     function drawEfficientFrontier(canvasId, strategies, palette) {
@@ -1797,6 +1994,36 @@
 
     /* ==================== VIEW 3: SCREENER ==================== */
     async function loadScreener() {
+      fetch('/api/hf_signals').then(r => r.json()).then(hfPlan => {
+        document.getElementById('hf-screener-subtitle').textContent =
+          `最新小时级信号截面: ${hfPlan.signal_bar_time} · 高频涡轮状态机 ${hfPlan.market_regime} · 激活宏观轴 ${(hfPlan.active_axes || []).join(', ') || 'CASH_STANDBY'} (0% 港股印花税 · T+0 随时进出)`;
+        document.getElementById('tbody-hf-signals').innerHTML = (hfPlan.rankings || []).map((r, idx) => {
+          const stChip = r.selected
+            ? `<span class="chip chip-gold">涡轮持仓 ${Number(r.target_weight_pct).toFixed(1)}%</span>`
+            : (r.qualified ? `<span class="chip chip-neutral">信号达标</span>` : `<span class="ink2">空仓观望</span>`);
+          const dirChip = r.direction === 'BEAR_2X'
+            ? `<span class="chip chip-down">${escHtml(r.axis)} · 反向做空2x</span>`
+            : `<span class="chip chip-up">${escHtml(r.axis)} · 顺势做多2x</span>`;
+          return `
+            <tr class="clickable ${r.selected ? 'row-highlight' : ''}" onclick="jumpToKline('${escJsStr(r.symbol)}')">
+              <td class="mono ink2">${String(idx + 1).padStart(2, '0')}</td>
+              <td>${stChip}</td>
+              <td><div class="sym-cell"><strong class="mono">${escHtml(r.symbol)}</strong><span class="ink2">${escHtml(r.name)}</span></div></td>
+              <td>${dirChip}</td>
+              <td class="num"><strong>${Number(r.score).toFixed(3)}</strong></td>
+              <td class="num">${Number(r.price_hkd).toFixed(3)}</td>
+              <td class="num ink2">${Number(r.ema90_hkd).toFixed(2)} / ${Number(r.ema180_hkd).toFixed(2)}</td>
+              <td class="num ${pnlClass(r.mom_36h_pct)}">${fmtPct(r.mom_36h_pct)}</td>
+              <td class="num ${pnlClass(r.mom_90h_pct)}">${fmtPct(r.mom_90h_pct)}</td>
+              <td class="num">${Number(r.annual_vol_pct).toFixed(1)}%</td>
+              <td class="num">${Number(r.er90).toFixed(3)}</td>
+              <td class="num ${pnlClass(r.cmf60 * 100)}">${Number(r.cmf60).toFixed(2)}</td>
+              <td class="num gold">${Number(r.stop_price_hkd).toFixed(3)}</td>
+            </tr>
+          `;
+        }).join('');
+      }).catch(() => {});
+
       const res = await fetch('/api/signals?account_id=live_paper');
       const plan = await res.json();
       const snap = plan.factor_snapshot;
@@ -2482,7 +2709,7 @@
     }
 
     function redrawAllCanvases() {
-      ['canvas-desk-nav', 'canvas-kline', 'canvas-research', 'canvas-frontier', 'canvas-regimes', 'canvas-replay'].forEach(id => {
+      ['canvas-desk-nav', 'canvas-kline', 'canvas-hf-dual', 'canvas-research', 'canvas-frontier', 'canvas-regimes', 'canvas-replay'].forEach(id => {
         const el = document.getElementById(id);
         if (el && el._repaint && el.offsetParent !== null) el._repaint();
       });

@@ -28,10 +28,13 @@ from ah_quant.backtest.engine import run_full_empirical_suite
 from ah_quant.broker.futu_adapter import FutuPaperBroker
 from ah_quant.broker.local_paper import LocalPaperBroker
 from ah_quant.broker.longport_adapter import (
+    ALL_LP_SYMBOL_META,
+    HF_LP_SYMBOL_META,
     LP_CASH_ANCHOR_SYMBOL,
     LP_EXTRA_STAMP_FRICTION,
     LP_SYMBOL_META,
     LP_TO_CANONICAL_SYMBOL,
+    LongPortHFT0PaperBroker,
     LongPortPaperBroker,
     compute_hk_proxy_chandelier_stops,
 )
@@ -45,6 +48,12 @@ from ah_quant.runner.paper_daemon import (
     RUNTIME_DIR,
     build_strategy_config,
     load_app_config,
+)
+from ah_quant.strategy.intraday_hf_t0 import (
+    AHIntradayMacroT0Strategy,
+    HF_REPORT_PATH,
+    load_hf_hourly_bars,
+    run_hf_dual_engine_empirical_suite,
 )
 from ah_quant.strategy.factors import calc_cmf, calc_rsi
 from ah_quant.strategy.structural_alpha import AHStructuralAlphaStrategy, StrategyConfig
@@ -144,7 +153,7 @@ def _build_allocation_blueprint(
         denom = max(total_equity_cny, sum(abs(float(o.get("net_cash_delta_cny", 0.0))) for o in pending_buys), 1.0)
         for o in pending_buys:
             sym = o["symbol"]
-            lp_meta = LP_SYMBOL_META.get(sym)
+            lp_meta = ALL_LP_SYMBOL_META.get(sym)
             canon = _HK_PROXY_TO_CANONICAL.get(sym, sym)
             spec = ASSET_BY_SYMBOL.get(canon)
             cat = lp_meta.category if lp_meta else (spec.category if spec else "EQUITY")
@@ -171,27 +180,110 @@ def serve_index():
     return FileResponse(STATIC_DIR / "index.html")
 
 
+ACCOUNT_QUERY_PATTERN = "^(dual_combined|longport_paper|longport_hf_paper|hf_walkforward_90d|walkforward_90d|live_paper)$"
+
+
+def _merge_dual_nav_histories(nav_a: List[dict], nav_b: List[dict], init_total_cny: float) -> List[dict]:
+    if not nav_a and not nav_b:
+        return []
+    if not nav_b:
+        return _enrich_nav_with_drawdown(nav_a)
+    if not nav_a:
+        return _enrich_nav_with_drawdown(nav_b)
+    map_a = {r["trade_date"]: r for r in nav_a}
+    map_b = {r["trade_date"]: r for r in nav_b}
+    all_d = sorted(set(map_a.keys()) | set(map_b.keys()))
+    last_a = nav_a[0]
+    last_b = nav_b[0]
+    merged = []
+    for d in all_d:
+        if d in map_a:
+            last_a = map_a[d]
+        if d in map_b:
+            last_b = map_b[d]
+        eq_tot = round(float(last_a.get("total_equity_cny", 200000.0)) + float(last_b.get("total_equity_cny", 200000.0)), 2)
+        cash_tot = round(float(last_a.get("cash_cny", 0.0)) + float(last_b.get("cash_cny", 0.0)), 2)
+        pos_tot = round(float(last_a.get("positions_value_cny", 0.0)) + float(last_b.get("positions_value_cny", 0.0)), 2)
+        ret_tot = round((eq_tot / max(init_total_cny, 1.0) - 1.0) * 100.0, 2)
+        merged.append(
+            {
+                "trade_date": d,
+                "cash_cny": cash_tot,
+                "positions_value_cny": pos_tot,
+                "total_equity_cny": eq_tot,
+                "total_return_pct": ret_tot,
+                "benchmark_return_pct": float(last_a.get("benchmark_return_pct", 0.0)),
+            }
+        )
+    return _enrich_nav_with_drawdown(merged)
+
+
 @app.get("/api/overview")
 def api_overview(
-    account_id: str = Query("longport_paper", pattern="^(longport_paper|walkforward_90d|live_paper)$")
+    account_id: str = Query("longport_paper", pattern=ACCOUNT_QUERY_PATTERN)
 ):
     fx = _provider.fetch_fx_hkdcny()
     quotes = _provider.fetch_live_quotes()
     live_prices = {s: q.price for s, q in quotes.items() if q.price > 0}
 
     lp = LongPortPaperBroker()
+    lp_hf = LongPortHFT0PaperBroker()
     is_new_inception = False
     using_longport = False
     lp_gateway_err = ""
-    if account_id == "longport_paper" and lp.is_configured():
+
+    if account_id == "dual_combined" and lp.is_configured():
         try:
-            summary = lp.get_account_summary(live_prices, fx)
+            s_a = lp.get_account_summary(live_prices, fx)
+            s_b = lp_hf.get_account_summary(live_prices, fx)
+            pos_a = [p.to_dict() for p in lp.get_positions(live_prices, fx, sleeve_equity_cny=s_a.total_equity_cny)]
+            pos_b = [p.to_dict() for p in lp_hf.get_positions(live_prices, fx, sleeve_equity_cny=s_b.total_equity_cny)]
+            ord_a = lp.get_orders(fx_hkdcny=fx)
+            ord_b = lp_hf.get_orders(fx_hkdcny=fx)
+            tot_init = round(s_a.initial_capital_cny + s_b.initial_capital_cny, 2)
+            tot_eq = round(s_a.total_equity_cny + s_b.total_equity_cny, 2)
+            positions = pos_a + pos_b
+            for p in positions:
+                p["weight_pct"] = round((float(p["market_value_cny"]) / max(tot_eq, 1.0)) * 100.0, 2)
+            orders = ord_a + ord_b
+            nav_a = lp.get_nav_history() or LocalPaperBroker(account_id="walkforward_90d").get_nav_history()
+            nav_b = lp_hf.get_nav_history() or LocalPaperBroker(account_id="hf_walkforward_90d").get_nav_history()
+            if not lp.get_nav_history() and not lp_hf.get_nav_history():
+                is_new_inception = True
+            nav_history = _merge_dual_nav_histories(nav_a, nav_b, tot_init)
+            summary_dict = {
+                "account_id": "dual_combined",
+                "broker_name": "长桥官方模拟盘 · 双引擎联合总账 (Engine A 中低频 + Engine B 高频T+0)",
+                "as_of_time": s_a.as_of_time,
+                "initial_capital_cny": tot_init,
+                "cash_cny": round(s_a.cash_cny + s_b.cash_cny, 2),
+                "positions_value_cny": round(s_a.positions_value_cny + s_b.positions_value_cny, 2),
+                "total_equity_cny": tot_eq,
+                "total_pnl_cny": round(s_a.total_pnl_cny + s_b.total_pnl_cny, 2),
+                "total_return_pct": round((tot_eq / max(tot_init, 1.0) - 1.0) * 100.0, 2),
+                "daily_pnl_cny": round(s_a.daily_pnl_cny + s_b.daily_pnl_cny, 2),
+                "daily_return_pct": round((s_a.daily_pnl_cny + s_b.daily_pnl_cny) / max(tot_init, 1.0) * 100.0, 2),
+                "max_drawdown_pct": round(min(s_a.max_drawdown_pct, s_b.max_drawdown_pct), 2),
+                "cumulative_fees_cny": round(s_a.cumulative_fees_cny + s_b.cumulative_fees_cny, 2),
+                "fx_hkdcny": fx,
+                "position_count": len(positions),
+                "pending_order_count": s_a.pending_order_count + s_b.pending_order_count,
+            }
+            using_longport = True
+        except Exception as exc:
+            lp_gateway_err = str(exc)
+
+    elif account_id in ("longport_paper", "longport_hf_paper") and lp.is_configured():
+        target_brk = lp_hf if account_id == "longport_hf_paper" else lp
+        shadow_wf_id = "hf_walkforward_90d" if account_id == "longport_hf_paper" else "walkforward_90d"
+        try:
+            summary = target_brk.get_account_summary(live_prices, fx)
             positions = [
-                p.to_dict() for p in lp.get_positions(live_prices, fx, sleeve_equity_cny=summary.total_equity_cny)
+                p.to_dict() for p in target_brk.get_positions(live_prices, fx, sleeve_equity_cny=summary.total_equity_cny)
             ]
-            orders = lp.get_orders(fx_hkdcny=fx)
-            wf_nav = LocalPaperBroker(account_id="walkforward_90d").get_nav_history()
-            lp_nav = lp.get_nav_history()
+            orders = target_brk.get_orders(fx_hkdcny=fx)
+            wf_nav = LocalPaperBroker(account_id=shadow_wf_id).get_nav_history()
+            lp_nav = target_brk.get_nav_history()
             if len(positions) == 0 and len(lp_nav) == 0 and len(wf_nav) > 0:
                 is_new_inception = True
                 nav_history = _enrich_nav_with_drawdown(wf_nav)
@@ -205,44 +297,59 @@ def api_overview(
                     }
                 ]
                 nav_history = _enrich_nav_with_drawdown(raw_lp_nav)
+            summary_dict = summary.to_dict()
             using_longport = True
         except Exception as exc:
             lp_gateway_err = str(exc)
 
     if not using_longport:
-        fallback_id = "walkforward_90d" if account_id == "longport_paper" else account_id
+        if account_id == "longport_hf_paper":
+            fallback_id = "hf_walkforward_90d"
+        elif account_id in ("longport_paper", "dual_combined"):
+            fallback_id = "walkforward_90d"
+        else:
+            fallback_id = account_id
         broker = LocalPaperBroker(account_id=fallback_id)
+        if fallback_id == "hf_walkforward_90d":
+            hf_px = {r["symbol"]: float(r["price_hkd"]) for r in AHIntradayMacroT0Strategy().build_live_hf_plan(provider=_provider, allow_live_topup=False).rankings}
+            live_prices = {**live_prices, **hf_px}
         summary = broker.get_account_summary(live_prices, fx)
         positions = [p.to_dict() for p in broker.get_positions(live_prices, fx)]
         orders = broker.get_orders(limit=60)
         raw_local_nav = broker.get_nav_history()
         nav_history = _enrich_nav_with_drawdown(raw_local_nav)
-        if fallback_id != "walkforward_90d" and len(positions) == 0 and len(raw_local_nav) == 0:
+        if fallback_id not in ("walkforward_90d", "hf_walkforward_90d") and len(positions) == 0 and len(raw_local_nav) == 0:
             wf_nav = LocalPaperBroker(account_id="walkforward_90d").get_nav_history()
             if wf_nav:
                 is_new_inception = True
                 nav_history = _enrich_nav_with_drawdown(wf_nav)
-        if positions:
+        if positions and fallback_id != "hf_walkforward_90d":
             live_stops = _compute_live_chandelier_stops()
             for p in positions:
                 if p["symbol"] in live_stops:
                     p["stop_price"] = live_stops[p["symbol"]]
+        summary_dict = summary.to_dict()
 
     heartbeat = read_json_safe(HEARTBEAT_FILE, dict)
     if lp_gateway_err and isinstance(heartbeat, dict):
         heartbeat = {**heartbeat, "longport_Transient_error": lp_gateway_err}
 
-    summary_dict = summary.to_dict()
     allocation = _build_allocation_blueprint(
         positions, orders, summary_dict["total_equity_cny"], summary_dict["cash_cny"]
     )
     _o, _h, _l, close_df, _v, _t = _provider.load_universe_panels("2025-06-01")
-    if using_longport and allocation:
+    if allocation:
         close_df = close_df.copy()
         for item in allocation:
             lp_sym = str(item.get("symbol") or "")
-            lp_m = LP_SYMBOL_META.get(lp_sym)
+            lp_m = ALL_LP_SYMBOL_META.get(lp_sym)
             if lp_m and lp_sym not in close_df.columns:
+                if lp_sym in HF_LP_SYMBOL_META:
+                    h60 = load_hf_hourly_bars(lp_sym, provider=_provider, allow_live_topup=False)
+                    if not h60.empty:
+                        d_s = h60["close"].resample("1D").last().dropna()
+                        close_df[lp_sym] = d_s.reindex(close_df.index).ffill()
+                        continue
                 p_df = _provider.load_proxy_daily_history(
                     lp_m.tencent_code, lp_sym, start_date="2025-06-01", refresh=False
                 )
@@ -289,13 +396,25 @@ def api_kline(symbol: str, bars: int = Query(120, ge=40, le=360)):
 
     canon = _HK_PROXY_TO_CANONICAL.get(symbol) or _HK_PROXY_TO_CANONICAL.get(norm_lp_sym, symbol)
     spec = ASSET_BY_SYMBOL.get(canon)
-    lp_meta = LP_SYMBOL_META.get(symbol) or LP_SYMBOL_META.get(norm_lp_sym)
+    lp_meta = ALL_LP_SYMBOL_META.get(symbol) or ALL_LP_SYMBOL_META.get(norm_lp_sym)
     if not spec and not lp_meta:
         raise HTTPException(status_code=404, detail=f"Unknown symbol: {symbol}")
 
-    # If user clicked a LongPort HKEx proxy ticker (e.g. 3070.HK / 2845.HK / 3173.HK), render its actual HKEx K-line!
+    # If user clicked a LongPort HKEx proxy ticker or HF T+0 ticker (e.g. 7266.HK / 7552.HK / 3110.HK), render its actual HKEx K-line!
     if lp_meta and symbol not in ASSET_BY_SYMBOL:
-        df = _provider.load_proxy_daily_history(lp_meta.tencent_code, lp_meta.lp_symbol, start_date="2023-01-01", refresh=False)
+        if lp_meta.lp_symbol in HF_LP_SYMBOL_META:
+            h60 = load_hf_hourly_bars(lp_meta.lp_symbol, provider=_provider, allow_live_topup=False)
+            if not h60.empty:
+                df = (
+                    h60.resample("1D")
+                    .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+                    .dropna(subset=["open", "close"])
+                )
+                df = df[df["volume"] > 0]
+            else:
+                df = _provider.load_proxy_daily_history(lp_meta.tencent_code, lp_meta.lp_symbol, start_date="2023-01-01", refresh=False)
+        else:
+            df = _provider.load_proxy_daily_history(lp_meta.tencent_code, lp_meta.lp_symbol, start_date="2023-01-01", refresh=False)
         meta_dict = {
             "code": lp_meta.tencent_code,
             "symbol": lp_meta.lp_symbol,
@@ -461,7 +580,7 @@ def api_kline(symbol: str, bars: int = Query(120, ge=40, le=360)):
 
 
 @app.get("/api/signals")
-def api_signals(account_id: str = Query("live_paper", pattern="^(longport_paper|walkforward_90d|live_paper)$")):
+def api_signals(account_id: str = Query("live_paper", pattern=ACCOUNT_QUERY_PATTERN)):
     fx = _provider.fetch_fx_hkdcny()
     quotes = _provider.fetch_live_quotes()
     live_prices = {s: q.price for s, q in quotes.items() if q.price > 0}
@@ -611,9 +730,46 @@ def api_force_sync():
     return JSONResponse(status)
 
 
+@app.get("/api/hf_signals")
+def api_hf_signals():
+    fx = _provider.fetch_fx_hkdcny()
+    lp_hf = LongPortHFT0PaperBroker()
+    hf_px = {}
+    cur_pos = {}
+    eq_cny = 200_000.0
+    mdd = 0.0
+    if lp_hf.is_configured():
+        try:
+            hf_px = lp_hf.fetch_hk_prices(list(HF_LP_SYMBOL_META.keys()))
+            s = lp_hf.get_account_summary(hf_px, fx)
+            eq_cny = s.total_equity_cny
+            mdd = s.max_drawdown_pct
+            cur_pos = {p.symbol: p.total_qty for p in lp_hf.get_positions(hf_px, fx, sleeve_equity_cny=eq_cny)}
+        except Exception:
+            pass
+    plan = AHIntradayMacroT0Strategy().build_live_hf_plan(
+        live_prices_hkd=hf_px,
+        current_positions=cur_pos,
+        portfolio_equity_cny=eq_cny,
+        fx_hkdcny=fx,
+        current_drawdown_pct=mdd,
+        provider=_provider,
+        allow_live_topup=False,
+    )
+    return JSONResponse(plan.to_dict())
+
+
+@app.get("/api/hf_research")
+def api_hf_research():
+    data = read_json_safe(HF_REPORT_PATH, dict)
+    if not data or "models" not in data:
+        data = run_hf_dual_engine_empirical_suite()
+    return JSONResponse(data)
+
+
 @app.get("/api/export/tearsheet")
 def api_export_tearsheet(
-    account_id: str = Query("longport_paper", pattern="^(longport_paper|walkforward_90d|live_paper)$")
+    account_id: str = Query("longport_paper", pattern=ACCOUNT_QUERY_PATTERN)
 ):
     ov_resp = api_overview(account_id=account_id)
     ov_data = json.loads(ov_resp.body.decode("utf-8"))

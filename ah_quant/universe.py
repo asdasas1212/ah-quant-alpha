@@ -59,6 +59,20 @@ ASSET_BY_SYMBOL: Dict[str, AssetSpec] = {a.symbol: a for a in UNIVERSE}
 ASSET_BY_CODE: Dict[str, AssetSpec] = {a.code: a for a in UNIVERSE}
 DEFENSIVE_BOND_SYMBOL = "511010.SH"
 
+# Disjoint HKEx 0%-Stamp-Duty T+0 Bi-Directional High-Frequency ETF Universe (Engine B: AH-HF-BiDir-T0-Alpha)
+# Kept separate from `UNIVERSE` so Engine A (22 core swing assets) remains 100% untouched & zero-collision.
+HF_T0_UNIVERSE: List[AssetSpec] = [
+    AssetSpec("hk07226", "7226.HK", "南方两倍看多恒科", "HK", "HKD", "ETF", "HK_TECH", 100, False, None),
+    AssetSpec("hk07552", "7552.HK", "南方两倍看空恒科", "HK", "HKD", "ETF", "HK_TECH_BEAR", 100, False, None),
+    AssetSpec("hk07200", "7200.HK", "南方两倍看多恒指", "HK", "HKD", "ETF", "HK_BROAD", 100, False, None),
+    AssetSpec("hk07500", "7500.HK", "南方两倍看空恒指", "HK", "HKD", "ETF", "HK_BROAD_BEAR", 100, False, None),
+    AssetSpec("hk07266", "7266.HK", "南方两倍做多纳指", "HK", "HKD", "ETF", "US_NDX", 100, False, None),
+    AssetSpec("hk07568", "7568.HK", "南方两倍看空纳指", "HK", "HKD", "ETF", "US_NDX_BEAR", 100, False, None),
+    AssetSpec("hk07299", "7299.HK", "南方两倍看多黄金", "HK", "HKD", "ETF", "GOLD", 100, False, None),
+]
+HF_ASSET_BY_SYMBOL: Dict[str, AssetSpec] = {a.symbol: a for a in HF_T0_UNIVERSE}
+EXTENDED_ASSET_BY_SYMBOL: Dict[str, AssetSpec] = {**ASSET_BY_SYMBOL, **HF_ASSET_BY_SYMBOL}
+
 
 @dataclass(frozen=True)
 class FeeBreakdown:

@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from ah_quant.broker.base import AccountSummary, BasePaperBroker, OrderRecord, PositionRecord
-from ah_quant.universe import ASSET_BY_SYMBOL, compute_execution_fees
+from ah_quant.universe import ASSET_BY_SYMBOL, EXTENDED_ASSET_BY_SYMBOL, compute_execution_fees
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "paper_trading.db"
 
@@ -195,7 +195,7 @@ class LocalPaperBroker(BasePaperBroker):
         timestamp_override: Optional[str] = None,
         allow_cash_scale_down: bool = False,
     ) -> OrderRecord:
-        spec = ASSET_BY_SYMBOL[symbol]
+        spec = EXTENDED_ASSET_BY_SYMBOL[symbol]
         side_u = side.upper()
         fx = fx_hkdcny if spec.currency == "HKD" else 1.0
         now_s = timestamp_override or dt.datetime.now().isoformat(timespec="seconds")
@@ -388,7 +388,7 @@ class LocalPaperBroker(BasePaperBroker):
                     has_unfilled_sell = True
                 continue
             sym = row["symbol"]
-            spec = ASSET_BY_SYMBOL[sym]
+            spec = EXTENDED_ASSET_BY_SYMBOL[sym]
             ref_px = float(row["ref_price"])
             px = live_prices.get(sym, ref_px)
             q_obj = live_quotes.get(sym) if live_quotes else None
@@ -510,7 +510,7 @@ class LocalPaperBroker(BasePaperBroker):
         tot_pos_cny = 0.0
         for r in rows:
             sym = r["symbol"]
-            spec = ASSET_BY_SYMBOL[sym]
+            spec = EXTENDED_ASSET_BY_SYMBOL[sym]
             qty = int(r["total_qty"])
             if qty <= 0:
                 continue
