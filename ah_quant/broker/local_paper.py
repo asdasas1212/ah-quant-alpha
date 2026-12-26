@@ -30,7 +30,7 @@ class LocalPaperBroker(BasePaperBroker):
     def __init__(
         self,
         account_id: str = "live_paper",
-        initial_capital_cny: float = 1_000_000.0,
+        initial_capital_cny: float = 200_000.0,
         db_path: Optional[Path] = None,
     ):
         self.account_id = account_id

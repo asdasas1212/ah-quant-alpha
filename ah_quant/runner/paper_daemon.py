@@ -57,12 +57,12 @@ class PaperTradingDaemon:
             max_entry_rsi=sp.get("max_entry_rsi", 82.0),
             cooldown_days=sp.get("cooldown_days", 5),
         )
-        self.initial_capital = float(self.app_cfg.get("initial_capital_cny", 1_000_000.0))
+        self.initial_capital = float(self.app_cfg.get("initial_capital_cny", 200_000.0))
         self.provider = MarketDataProvider()
         self.strategy = AHStructuralAlphaStrategy(self.strat_cfg)
         self.live_broker = LocalPaperBroker("live_paper", self.initial_capital, db_path=db_path)
         self.wf_broker = LocalPaperBroker("walkforward_90d", self.initial_capital, db_path=db_path)
-        self.lp_broker = LongPortPaperBroker(float(self.app_cfg.get("longport_budget_hkd", 1_000_000.0)))
+        self.lp_broker = LongPortPaperBroker(float(self.app_cfg.get("longport_budget_cny", self.initial_capital)))
         self.heartbeat_path = RUNTIME_DIR / "daemon_heartbeat.json"
 
     def bootstrap_walkforward_account(self, lookback_sessions: int = 90, force: bool = False) -> dict:
@@ -244,6 +244,10 @@ class PaperTradingDaemon:
 
         positions = self.live_broker.get_positions(live_prices, fx)
         summary = self.live_broker.get_account_summary(live_prices, fx)
+        # Auto-reset empty pre-open local account if configured principal changed (e.g. 100w -> 20w)
+        if not positions and abs(summary.initial_capital_cny - self.initial_capital) > 1.0:
+            self.live_broker.reset_account(self.initial_capital)
+            summary = self.live_broker.get_account_summary(live_prices, fx)
         cur_pos_map = {p.symbol: p.total_qty for p in positions}
         # For next-session queued orders, all current holdings will be T+1 settled by next trading day
         sellable_map = {p.symbol: (p.sellable_qty if open_markets else p.total_qty) for p in positions}
@@ -296,9 +300,20 @@ class PaperTradingDaemon:
         lp_submitted = []
         if self.app_cfg.get("broker_mode") == "longport" and self.lp_broker.is_configured():
             try:
+                lp_plan = self.strategy.build_live_rebalance_plan(
+                    high_df,
+                    low_df,
+                    close_df,
+                    live_prices=live_prices,
+                    current_positions={},
+                    available_sellable_qty={},
+                    portfolio_equity_cny=self.lp_broker.budget_cny,
+                    fx_hkdcny=fx,
+                    ignore_cn_lot_cap=True,
+                )
                 lp_submitted = [
                     r.to_dict()
-                    for r in self.lp_broker.sync_target_weights(plan.target_weights, fx, today_s)
+                    for r in self.lp_broker.sync_target_weights(lp_plan.target_weights, fx, today_s)
                 ]
             except Exception as lp_exc:
                 lp_submitted = [{"error": str(lp_exc)}]
@@ -349,9 +364,11 @@ class InteractiveReplaySession:
     """
 
     def __init__(self, db_path: Optional[Path] = None):
+        cfg = load_app_config()
+        self.initial_capital = float(cfg.get("initial_capital_cny", 200_000.0))
         self.provider = MarketDataProvider()
         self.strategy = AHStructuralAlphaStrategy(StrategyConfig())
-        self.broker = LocalPaperBroker("sandbox_replay", 1_000_000.0, db_path=db_path)
+        self.broker = LocalPaperBroker("sandbox_replay", self.initial_capital, db_path=db_path)
         self.state_file = RUNTIME_DIR / "replay_cursor.json"
         self._panels = None
 
@@ -364,7 +381,7 @@ class InteractiveReplaySession:
         open_df, _h, _l, close_df, _v, _t = self._get_panels()
         start_idx = max(70, len(close_df) - lookback_days)
         d_str = str(close_df.index[start_idx].date())
-        self.broker.reset_account(1_000_000.0, start_date=d_str)
+        self.broker.reset_account(self.initial_capital, start_date=d_str)
         state = {
             "start_idx": start_idx,
             "cursor_idx": start_idx,

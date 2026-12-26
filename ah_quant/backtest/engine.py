@@ -60,7 +60,7 @@ def simulate_weight_schedule(
     open_df: pd.DataFrame,
     close_df: pd.DataFrame,
     traded_df: pd.DataFrame,
-    initial_capital_cny: float = 1_000_000.0,
+    initial_capital_cny: float = 200_000.0,
     fx_hkdcny: float = 0.88,
     rebalance_band: float = 0.04,
 ) -> Tuple[pd.Series, List[dict]]:
@@ -308,7 +308,7 @@ def compute_monthly_returns(nav: pd.Series, start_date: str = "2024-01-01") -> D
     return out
 
 
-def run_full_empirical_suite(output_dir: Path | None = None) -> dict:
+def run_full_empirical_suite(output_dir: Path | None = None, initial_capital_cny: float = 200_000.0) -> dict:
     """Run all 6 strategy comparisons (2024-2026) with exact integer-lot simulation and export JSON report."""
     provider = MarketDataProvider()
     open_df, high_df, low_df, close_df, _vol_df, traded_df = provider.load_universe_panels("2023-01-01")
@@ -316,7 +316,7 @@ def run_full_empirical_suite(output_dir: Path | None = None) -> dict:
 
     alpha_strat = AHStructuralAlphaStrategy(StrategyConfig())
     candidates = [
-        ("AH_Structural_Alpha", "A+H结构化多因子趋势+波动率目标+ATR吊灯止损 (主策略)", alpha_strat.generate_historical_weights(high_df, low_df, close_df)),
+        ("AH_Structural_Alpha", "A+H结构化多因子趋势+波动率目标+ATR吊灯止损 (主策略)", alpha_strat.generate_historical_weights(high_df, low_df, close_df, reference_capital_cny=initial_capital_cny, fx_hkdcny=fx)),
         ("Benchmark_50CN_50HK", "50%沪深300ETF + 50%盈富基金 (A+H双市场基准)", _baseline_50_50(close_df)),
         ("Pure_CS_Momentum", "纯截面20日动量Top4轮动 (无风控/无行业上限)", _baseline_pure_momentum(close_df)),
         ("Donchian_Turtle", "20日唐奇安突破 + 逆波动加权 (海龟改良)", _baseline_donchian(high_df, low_df, close_df)),
@@ -330,7 +330,7 @@ def run_full_empirical_suite(output_dir: Path | None = None) -> dict:
     alpha_monthly = {}
 
     for key, label, w_df in candidates:
-        nav, trades = simulate_weight_schedule(w_df, open_df, close_df, traded_df, fx_hkdcny=fx)
+        nav, trades = simulate_weight_schedule(w_df, open_df, close_df, traded_df, initial_capital_cny=initial_capital_cny, fx_hkdcny=fx)
         sub_nav = nav.loc["2024-01-01":]
         norm_nav = (sub_nav / sub_nav.iloc[0]).round(4)
         curves[key] = {str(d.date()): float(v) for d, v in norm_nav.items()}

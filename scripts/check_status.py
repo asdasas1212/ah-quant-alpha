@@ -91,8 +91,8 @@ def main() -> None:
             )
         print()
 
-    print_account_report("walkforward_90d", "近90交易日实盘级走步模拟账本", live_prices, fx)
-    print_account_report("live_paper", "本地全新百万对比模拟账户", live_prices, fx)
+    print_account_report("walkforward_90d", "近90交易日实盘级走步模拟账本 (20万本金)", live_prices, fx)
+    print_account_report("live_paper", "本地全新20万对比模拟账户", live_prices, fx)
 
 
 if __name__ == "__main__":

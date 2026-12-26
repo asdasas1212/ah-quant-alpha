@@ -87,7 +87,12 @@ class AHStructuralAlphaStrategy:
         self.cfg = config or StrategyConfig()
 
     def generate_historical_weights(
-        self, high_df: pd.DataFrame, low_df: pd.DataFrame, close_df: pd.DataFrame
+        self,
+        high_df: pd.DataFrame,
+        low_df: pd.DataFrame,
+        close_df: pd.DataFrame,
+        reference_capital_cny: float = 200_000.0,
+        fx_hkdcny: float = 0.88,
     ) -> pd.DataFrame:
         """
         Generate causal daily target weights matrix `W[t, symbol]` computed strictly
@@ -151,11 +156,17 @@ class AHStructuralAlphaStrategy:
                 ranked = sorted(scores.keys(), key=lambda x: scores[x], reverse=True)
                 selected: List[str] = []
                 cat_counts: Dict[str, int] = {}
+                max_lot_budget = reference_capital_cny * self.cfg.max_single_weight * 1.15
                 for s in ranked:
-                    cat = ASSET_BY_SYMBOL[s].category
-                    if cat_counts.get(cat, 0) < self.cfg.max_per_category:
-                        selected.append(s)
-                        cat_counts[cat] = cat_counts.get(cat, 0) + 1
+                    spec = ASSET_BY_SYMBOL[s]
+                    if cat_counts.get(spec.category, 0) >= self.cfg.max_per_category:
+                        continue
+                    fx = fx_hkdcny if spec.currency == "HKD" else 1.0
+                    one_lot_cny = float(close_df.at[dt, s]) * spec.lot_size * fx
+                    if one_lot_cny > max_lot_budget:
+                        continue
+                    selected.append(s)
+                    cat_counts[spec.category] = cat_counts.get(spec.category, 0) + 1
                     if len(selected) >= self.cfg.top_k:
                         break
 
@@ -191,6 +202,7 @@ class AHStructuralAlphaStrategy:
         available_sellable_qty: Dict[str, int],
         portfolio_equity_cny: float,
         fx_hkdcny: float,
+        ignore_cn_lot_cap: bool = False,
     ) -> RebalancePlan:
         """
         Compute live target portfolio weights & integer-lot executable orders
@@ -223,7 +235,7 @@ class AHStructuralAlphaStrategy:
             fx = fx_hkdcny if spec.currency == "HKD" else 1.0
             one_lot_cny = px * spec.lot_size * fx
             max_budget_cny = portfolio_equity_cny * self.cfg.max_single_weight * 1.15
-            if one_lot_cny > max_budget_cny:
+            if not ignore_cn_lot_cap and one_lot_cny > max_budget_cny:
                 continue  # Skip single board lot too large for current account size
             selected.append(r.symbol)
             cat_counts[spec.category] = cat_counts.get(spec.category, 0) + 1

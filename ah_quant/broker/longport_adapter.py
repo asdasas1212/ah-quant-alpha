@@ -95,8 +95,17 @@ class LongPortPaperBroker(BasePaperBroker):
     _shared_ctx = None
     _shared_token = ""
 
-    def __init__(self, budget_hkd: float = 1_000_000.0):
-        self.budget_hkd = float(budget_hkd)
+    def __init__(self, budget_cny: Optional[float] = None):
+        if budget_cny is None:
+            import json
+            cfg_p = PROJECT_ROOT / "config" / "default_config.json"
+            if cfg_p.exists():
+                cfg_d = json.loads(cfg_p.read_text(encoding="utf-8"))
+                budget_cny = float(cfg_d.get("longport_budget_cny", cfg_d.get("initial_capital_cny", 200_000.0)))
+            else:
+                budget_cny = 200_000.0
+        self.budget_cny = float(budget_cny)
+        self.budget_hkd = round(self.budget_cny / 0.852, 2)
 
     def _load_env(self) -> tuple[str, str, str]:
         load_dotenv(PROJECT_ROOT / ".env", override=True)
@@ -181,7 +190,7 @@ class LongPortPaperBroker(BasePaperBroker):
             "error": err_msg,
             "ready": bool(pkg_installed and has_keys and connected),
             "setup_guide": [
-                f"通道状态: {'已直连官方模拟账户 (' + channel + ') · 港元模拟本金 HK$' + f'{min(self.budget_hkd, hkd_equity):,.2f}' if connected else '待配置 Access Token'}",
+                f"通道状态: {'已直连官方模拟账户 (' + channel + ') · 策略配置本金 ¥' + f'{self.budget_cny:,.0f}' if connected else '待配置 Access Token'}",
                 "跨市场路由: A股信号自动映射至港交所挂牌对应 H股 / A股核心ETF (如 600036.SH → 3968.HK, 600519.SH → 2822.HK)",
                 "实盘隔离锁: 强制校验 account_channel 含 'paper' 模拟标识方可提交委托，严防误触实盘资金",
             ],
@@ -306,6 +315,12 @@ class LongPortPaperBroker(BasePaperBroker):
                     "reason": f"官方单号 #{o.order_id} · {status_raw}" + (f" · {raw_remark}" if raw_remark else ""),
                 }
             )
+        out.sort(
+            key=lambda r: (
+                0 if r["status"] == "PENDING_OPEN" else (1 if r["status"] == "FILLED" else 2),
+                r["created_at"],
+            )
+        )
         return out
 
     def get_account_summary(self, live_prices: Dict[str, float], fx_hkdcny: float) -> AccountSummary:
@@ -323,16 +338,18 @@ class LongPortPaperBroker(BasePaperBroker):
         positions = self.get_positions(live_prices, fx_hkdcny)
         orders = self.get_orders(fx_hkdcny)
         pending_cnt = sum(1 for o in orders if o["status"] == "PENDING_OPEN")
+        pending_buy_cny = sum(
+            abs(float(o["net_cash_delta_cny"]))
+            for o in orders
+            if o["status"] == "PENDING_OPEN" and o["side"] == "BUY"
+        )
 
+        self.budget_hkd = round(self.budget_cny / max(fx_hkdcny, 0.5), 2)
         pos_val_cny = round(sum(p.market_value_cny for p in positions), 2)
         unreal_pnl_cny = round(sum(p.unrealized_pnl_cny for p in positions), 2)
-        # Total HKD cash in the HK$1,000,000 sleeve includes cash reserved (`frozen_cash`) for open buy orders
-        init_cny = round(self.budget_hkd * fx_hkdcny, 2)
-        total_sleeve_hkd_cash = max(0.0, min(self.budget_hkd, hkd_avail + hkd_frozen))
-        tot_eq_cny = round(total_sleeve_hkd_cash * fx_hkdcny + pos_val_cny, 2) if (pos_val_cny > 0 or hkd_frozen > 0) else init_cny
-        if pos_val_cny == 0:
-            tot_eq_cny = init_cny
-        free_cash_cny = round(max(0.0, hkd_avail) * fx_hkdcny, 2)
+        init_cny = round(self.budget_cny, 2)
+        tot_eq_cny = round(init_cny + unreal_pnl_cny, 2)
+        free_cash_cny = round(max(0.0, tot_eq_cny - pos_val_cny - pending_buy_cny), 2)
         tot_ret = round((tot_eq_cny / init_cny - 1.0) * 100.0, 2) if init_cny > 0 else 0.0
 
         return AccountSummary(
@@ -443,6 +460,7 @@ class LongPortPaperBroker(BasePaperBroker):
                 cur_qty[s] = int(float(pos.quantity))
                 avail_qty[s] = int(float(pos.available_quantity))
 
+        self.budget_hkd = round(self.budget_cny / max(fx_hkdcny, 0.5), 2)
         open_order_syms: set[str] = set()
         active_orders = []
         for o in ctx.today_orders():
@@ -451,23 +469,27 @@ class LongPortPaperBroker(BasePaperBroker):
                 open_order_syms.add(str(o.symbol))
                 active_orders.append(o)
 
-        # Pre-trade cash audit: if open pending buy orders exceed budget_hkd * 0.995, trim cash-anchor leg (3053.HK)
+        # Pre-trade budget reconciliation: if open pending buy orders exceed current budget_hkd * 0.995
+        # (e.g. after user changes configured principal from 100w to 20w), cancel stale orders cleanly to resize!
         pending_buy_hkd = sum(
             float(o.quantity) * float(o.price or 0.0)
             for o in active_orders
             if "Buy" in str(o.side)
         )
-        if pending_buy_hkd > self.budget_hkd * 0.995:
-            for o in active_orders:
-                if str(o.symbol) == "3053.HK" and "Buy" in str(o.side):
+        has_oversized_leg = any(
+            "Buy" in str(o.side) and float(o.quantity) * float(o.price or 0.0) > self.budget_hkd * 0.42
+            for o in active_orders
+        )
+        if pending_buy_hkd > self.budget_hkd * 0.995 or has_oversized_leg:
+            for o in list(active_orders):
+                if "Buy" in str(o.side):
                     ctx.cancel_order(str(o.order_id))
-                    open_order_syms.discard("3053.HK")
-                    pending_buy_hkd -= float(o.quantity) * float(o.price or 0.0)
+                    open_order_syms.discard(str(o.symbol))
                     append_audit_event(
-                        "CASH_GUARD_TRIM_CANCEL",
-                        {"order_id": str(o.order_id), "symbol": "3053.HK", "reason": "Trimmed to enforce zero-margin HKD sleeve cap"},
+                        "BUDGET_RESIZE_CANCEL",
+                        {"order_id": str(o.order_id), "symbol": str(o.symbol), "new_budget_hkd": self.budget_hkd},
                     )
-                    break
+            pending_buy_hkd = 0.0
 
         all_lp_syms = sorted(set(agg_weights.keys()) | set(cur_qty.keys()))
         hk_prices = self.fetch_hk_prices(all_lp_syms)
