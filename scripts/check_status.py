@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 from ah_quant.broker.local_paper import LocalPaperBroker
 from ah_quant.broker.longport_adapter import HF_LP_SYMBOL_META, LongPortHFT0PaperBroker, LongPortPaperBroker
 from ah_quant.data.market_data import MarketDataProvider
+from ah_quant.strategy.intraday_hf_t0 import AHIntradayMacroT0Strategy
 
 
 def print_account_report(account_id: str, title: str, live_prices: dict, fx: float) -> None:
@@ -71,6 +72,17 @@ def main() -> None:
     fx = provider.fetch_fx_hkdcny()
     quotes = provider.fetch_live_quotes()
     live_prices = {s: q.price for s, q in quotes.items() if q.price > 0}
+    try:
+        hf_plan = AHIntradayMacroT0Strategy().build_live_hf_plan(provider=provider, allow_live_topup=False)
+        for rk in hf_plan.rankings:
+            if float(rk.get("price_hkd", 0.0)) > 0:
+                live_prices.setdefault(rk["symbol"], float(rk["price_hkd"]))
+        hf_live_q = provider.fetch_hk_l1_quotes(list(HF_LP_SYMBOL_META.keys()))
+        for sym_hk, q_hk in hf_live_q.items():
+            if q_hk.price > 0:
+                live_prices[sym_hk] = q_hk.price
+    except Exception:
+        pass
     print(f"实时汇率 HKDCNY = {fx:.4f} | Web 可视化终端: http://127.0.0.1:8688\n")
 
     lp = LongPortPaperBroker()
@@ -124,10 +136,13 @@ def main() -> None:
                 if pending_lp:
                     print(f"\n[长桥官方在途/预埋委托单 ({len(pending_lp)} 笔)]")
                     for o in pending_lp:
-                        px_disp = float(o.get("fill_price") or o.get("ref_price") or 0.0)
+                        px_disp = float(o.get("ref_price") or o.get("fill_price") or 0.0)
+                        rem_q = int(o.get("remaining_qty", o["qty"]))
+                        tot_q = int(o["qty"])
+                        qty_lbl = f"{rem_q:6d}股(总{tot_q})" if rem_q != tot_q else f"{tot_q:6d}股"
                         print(
                             f"  • {o['side']:4s} {o['symbol']:8s} ({o['name']}) "
-                            f"{int(o['qty']):6d}股 @ {px_disp:.3f} {o.get('currency', 'HKD')} | {o['reason']}"
+                            f"{qty_lbl} @ {px_disp:.3f} {o.get('currency', 'HKD')} | {o['reason']}"
                         )
 
                 if filled_lp:

@@ -18,6 +18,37 @@ import requests
 from ah_quant.universe import ASSET_BY_SYMBOL, AssetSpec, UNIVERSE
 
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "cache"
+HK_TZ = dt.timezone(dt.timedelta(hours=8))
+
+
+def parse_quote_timestamp(ts_str: str, tz: dt.timezone = HK_TZ) -> Optional[dt.datetime]:
+    """
+    Parse Tencent CN (`20261228101503`), Tencent HK (`2026/12/28 10:15:03`), ISO-8601,
+    or date-only (`2026-12-25`) quote timestamps into timezone-aware `datetime`.
+    """
+    raw = str(ts_str or "").strip()
+    if not raw:
+        return None
+    if len(raw) == 14 and raw.isdigit():
+        try:
+            return dt.datetime.strptime(raw, "%Y%m%d%H%M%S").replace(tzinfo=tz)
+        except ValueError:
+            return None
+    norm = raw.replace("/", "-")
+    if len(norm) == 10 and norm[4:5] == "-" and norm[7:8] == "-":
+        try:
+            d_obj = dt.date.fromisoformat(norm)
+            return dt.datetime.combine(d_obj, dt.time(16, 0, 0), tzinfo=tz)
+        except ValueError:
+            return None
+    try:
+        iso_s = norm.replace(" ", "T").replace("Z", "+00:00")
+        parsed = dt.datetime.fromisoformat(iso_s)
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=tz)
+        return parsed.astimezone(tz)
+    except ValueError:
+        return None
 
 # Official SSE/SZSE (CN) & HKEx (HK) Public Market Holidays (2026-2027)
 CN_HOLIDAYS: Set[str] = {
@@ -83,6 +114,26 @@ class LiveQuote:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+    @property
+    def spread_pct(self) -> float:
+        """Relative Level-1 bid-ask spread `(ask1 - bid1) / mid`, or 0.0 when book is unquoted/locked."""
+        if self.bid1 > 0 and self.ask1 > self.bid1:
+            mid = 0.5 * (self.bid1 + self.ask1)
+            return (self.ask1 - self.bid1) / mid if mid > 0 else 0.0
+        return 0.0
+
+    def age_seconds(self, now: Optional[dt.datetime] = None) -> Optional[float]:
+        """Compute quote staleness in seconds relative to `now` (in UTC+8 exchange timezone)."""
+        parsed = parse_quote_timestamp(self.timestamp)
+        if parsed is None:
+            return None
+        ref_now = now or dt.datetime.now(HK_TZ)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=HK_TZ)
+        else:
+            ref_now = ref_now.astimezone(HK_TZ)
+        return (ref_now - parsed).total_seconds()
 
 
 class MarketDataProvider:
@@ -494,22 +545,112 @@ class MarketDataProvider:
     def is_intraday_break(cls, now: Optional[dt.datetime] = None) -> bool:
         """Return True during midday lunch break (`11:30-13:00` CN or `12:00-13:00` HK) on active trading days."""
         now_dt = now or dt.datetime.now()
-        hm = now_dt.hour * 100 + now_dt.minute
-        cn_mid = cls.is_trading_day("CN", now_dt.date()) and (930 <= hm < 1500) and not cls.is_market_open("CN", now_dt)
-        hk_mid = cls.is_trading_day("HK", now_dt.date()) and (930 <= hm < 1600) and not cls.is_market_open("HK", now_dt)
+        t = now_dt.time()
+        cn_mid = cls.is_trading_day("CN", now_dt.date()) and (dt.time(9, 30) <= t < dt.time(15, 0)) and not cls.is_market_open("CN", now_dt)
+        hk_mid = cls.is_trading_day("HK", now_dt.date()) and (dt.time(9, 30) <= t < dt.time(16, 0)) and not cls.is_market_open("HK", now_dt)
         return bool(cn_mid or hk_mid)
 
     @classmethod
-    def is_market_open(cls, market: str, now: Optional[dt.datetime] = None) -> bool:
-        """Check whether CN (SSE/SZSE) or HK (HKEx) regular continuous auction is open (holiday-aware)."""
+    def get_hkex_session_phase(cls, now: Optional[dt.datetime] = None) -> str:
+        """
+        Return exact HKEx microstructure session phase on trading days:
+        - `CLOSED`: weekend or HKEx public holiday
+        - `PRE_POS`: `00:00:00 - 09:00:00`
+        - `POS_INPUT`: `09:00:00 - 09:15:00` (Pre-Opening Session order input; ALO/AO only)
+        - `POS_NO_CANCEL`: `09:15:00 - 09:20:00` (Pre-Opening no-cancel / no-amend period)
+        - `POS_MATCHING_FREEZE`: `09:20:00 - 09:30:00` (POS random matching & blocking freeze)
+        - `OPENING_BUFFER`: `09:30:00 - 09:30:15` (First 15s continuous open liquidity vacuum guard)
+        - `CONTINUOUS_AM`: `09:30:15 - 12:00:00`
+        - `LUNCH_BREAK`: `12:00:00 - 13:00:00`
+        - `CONTINUOUS_PM`: `13:00:00 - 16:00:00`
+        - `CAS_REF_FIXING`: `16:00:00 - 16:01:00` (Closing Auction reference price fixing pause)
+        - `CAS_INPUT`: `16:01:00 - 16:06:00` (Closing Auction ALO/AO input within +-5% collar)
+        - `CAS_NO_CANCEL`: `16:06:00 - 16:10:00` (Closing Auction no-cancel & random close)
+        - `POST_CLOSE`: `>= 16:10:00`
+        """
+        now_dt = now or dt.datetime.now()
+        if not cls.is_trading_day("HK", now_dt.date()):
+            return "CLOSED"
+        t = now_dt.time()
+        if t < dt.time(9, 0, 0):
+            return "PRE_POS"
+        if t < dt.time(9, 15, 0):
+            return "POS_INPUT"
+        if t < dt.time(9, 20, 0):
+            return "POS_NO_CANCEL"
+        if t < dt.time(9, 30, 0):
+            return "POS_MATCHING_FREEZE"
+        if t < dt.time(9, 30, 15):
+            return "OPENING_BUFFER"
+        if t < dt.time(12, 0, 0):
+            return "CONTINUOUS_AM"
+        if t < dt.time(13, 0, 0):
+            return "LUNCH_BREAK"
+        if t < dt.time(16, 0, 0):
+            return "CONTINUOUS_PM"
+        if t < dt.time(16, 1, 0):
+            return "CAS_REF_FIXING"
+        if t < dt.time(16, 6, 0):
+            return "CAS_INPUT"
+        if t < dt.time(16, 10, 0):
+            return "CAS_NO_CANCEL"
+        return "POST_CLOSE"
+
+    @classmethod
+    def is_hkex_pos_session(cls, now: Optional[dt.datetime] = None) -> bool:
+        """Return True during HKEx Pre-Opening Auction Session (`09:00:00 - 09:20:00` POS & `09:20-09:30` freeze)."""
+        return cls.get_hkex_session_phase(now) in {"POS_INPUT", "POS_NO_CANCEL", "POS_MATCHING_FREEZE"}
+
+    @classmethod
+    def is_hkex_cas_session(cls, now: Optional[dt.datetime] = None) -> bool:
+        """Return True during HKEx Closing Auction Session (`16:00:00 - 16:10:00` CAS)."""
+        return cls.get_hkex_session_phase(now) in {"CAS_REF_FIXING", "CAS_INPUT", "CAS_NO_CANCEL"}
+
+    @classmethod
+    def is_hkex_auction_session(cls, now: Optional[dt.datetime] = None) -> bool:
+        """Return True during either HKEx Pre-Opening Session (POS) or Closing Auction Session (CAS)."""
+        return cls.is_hkex_pos_session(now) or cls.is_hkex_cas_session(now)
+
+    @classmethod
+    def is_hkex_cancel_forbidden(cls, now: Optional[dt.datetime] = None) -> bool:
+        """Return True during HKEx exchange-enforced no-cancel / matching windows (`09:15-09:30`, `16:00-16:01`, `16:06-16:10`)."""
+        return cls.get_hkex_session_phase(now) in {
+            "POS_NO_CANCEL",
+            "POS_MATCHING_FREEZE",
+            "CAS_REF_FIXING",
+            "CAS_NO_CANCEL",
+        }
+
+    @classmethod
+    def is_opening_stabilization_window(
+        cls,
+        market: str = "HK",
+        now: Optional[dt.datetime] = None,
+        window_seconds: int = 15,
+    ) -> bool:
+        """Return True during the first `window_seconds` (default 15s: `09:30:00-09:30:15`) of continuous open."""
         now_dt = now or dt.datetime.now()
         if not cls.is_trading_day(market, now_dt.date()):
             return False
-        hm = now_dt.hour * 100 + now_dt.minute
+        open_dt = dt.datetime.combine(now_dt.date(), dt.time(9, 30, 0), tzinfo=now_dt.tzinfo)
+        elapsed = (now_dt - open_dt).total_seconds()
+        return 0.0 <= elapsed < max(0, int(window_seconds))
+
+    @classmethod
+    def is_market_open(cls, market: str, now: Optional[dt.datetime] = None) -> bool:
+        """
+        Check whether CN (SSE/SZSE) or HK (HKEx) regular continuous trading session (CTS) is open.
+        Excludes HKEx `09:00-09:30` POS and `16:00-16:10` CAS auction windows so continuous-only
+        `OrderType.LO` orders and cancel-replace chasers never fire illegally into auction sessions.
+        """
+        now_dt = now or dt.datetime.now()
+        if not cls.is_trading_day(market, now_dt.date()):
+            return False
+        t = now_dt.time()
         if market.upper() == "CN":
-            return (930 <= hm <= 1130) or (1300 <= hm <= 1500)
-        else:  # HK
-            return (930 <= hm <= 1200) or (1300 <= hm <= 1600)
+            return (dt.time(9, 30) <= t < dt.time(11, 30)) or (dt.time(13, 0) <= t < dt.time(15, 0))
+        else:  # HK Continuous Trading Session (09:30:00-12:00:00, 13:00:00-16:00:00)
+            return (dt.time(9, 30) <= t < dt.time(12, 0)) or (dt.time(13, 0) <= t < dt.time(16, 0))
 
 
 def _safe_float(val: str) -> float:

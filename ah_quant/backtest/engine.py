@@ -65,6 +65,7 @@ def simulate_weight_schedule(
     initial_capital_cny: float = 200_000.0,
     fx_hkdcny: float = 0.88,
     rebalance_band: float = 0.04,
+    hk_platform_fee_hkd: float = 0.0,
 ) -> Tuple[pd.Series, List[dict]]:
     """
     Simulate daily close-signal -> next-open integer-lot portfolio execution
@@ -116,7 +117,7 @@ def simulate_weight_schedule(
                     )
                     sell_qty = sell_lots * spec.lot_size
                     if sell_qty > 0:
-                        fee = compute_execution_fees(spec, "SELL", raw_open[s], sell_qty)
+                        fee = compute_execution_fees(spec, "SELL", raw_open[s], sell_qty, hk_platform_fee_hkd=hk_platform_fee_hkd)
                         proceeds_cny = (fee.effective_price * sell_qty - fee.total_fee) * fx
                         holdings[s] -= sell_qty
                         cash_cny += proceeds_cny
@@ -164,7 +165,7 @@ def simulate_weight_schedule(
                     if one_lot_cny <= 0 or need_cny < one_lot_cny * 0.80:
                         continue
                     lots_est = int(need_cny // (one_lot_cny * 1.003)) or 1
-                    fee_est = compute_execution_fees(spec, "BUY", raw_open[s], lots_est * spec.lot_size)
+                    fee_est = compute_execution_fees(spec, "BUY", raw_open[s], lots_est * spec.lot_size, hk_platform_fee_hkd=hk_platform_fee_hkd)
                     leg_cost = (fee_est.effective_price * lots_est * spec.lot_size + fee_est.total_fee) * fx
                     total_cash_required += max(leg_cost, min(need_cny, lots_est * one_lot_cny * 1.0031) / 0.996)
 
@@ -209,7 +210,7 @@ def simulate_weight_schedule(
                 buy_qty = lots * spec.lot_size
                 if buy_qty <= 0:
                     continue
-                fee = compute_execution_fees(spec, "BUY", raw_open[s], buy_qty)
+                fee = compute_execution_fees(spec, "BUY", raw_open[s], buy_qty, hk_platform_fee_hkd=hk_platform_fee_hkd)
                 cost_cny = (fee.effective_price * buy_qty + fee.total_fee) * fx
                 if cost_cny <= cash_cny:
                     holdings[s] += buy_qty

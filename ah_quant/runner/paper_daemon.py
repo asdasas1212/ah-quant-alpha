@@ -40,7 +40,17 @@ from ah_quant.data.market_data import MarketDataProvider
 from ah_quant.io_guard import FileLock, atomic_write_json, read_json_safe
 from ah_quant.notify.feishu import get_notifier
 from ah_quant.strategy.factors import compute_factor_panels
-from ah_quant.strategy.intraday_hf_t0 import AHIntradayMacroT0Strategy, HF_SYMBOLS, HFStrategyConfig
+from ah_quant.strategy.intraday_hf_t0 import (
+    AHIntradayMacroT0Strategy,
+    DynamicIdleQuota,
+    HF_ANNUAL_BARS,
+    HF_AXIS_OF,
+    HF_BEAR_SYMBOLS,
+    HF_SYMBOLS,
+    HFStrategyConfig,
+    compute_dynamic_idle_hf_quota,
+    load_hf_hourly_bars,
+)
 from ah_quant.strategy.structural_alpha import AHStructuralAlphaStrategy, StrategyConfig
 from ah_quant.universe import ASSET_BY_SYMBOL, DEFENSIVE_BOND_SYMBOL
 
@@ -84,11 +94,23 @@ class PaperTradingDaemon:
         self.strategy = AHStructuralAlphaStrategy(self.strat_cfg)
         self.hf_strategy = AHIntradayMacroT0Strategy(HFStrategyConfig())
         self.enable_hf_engine = bool(self.app_cfg.get("enable_hf_t0_engine", True))
+        self.enable_dynamic_idle_sharing = bool(self.app_cfg.get("enable_dynamic_idle_sharing", False))
+        self.shared_total_budget_cny = float(self.app_cfg.get("shared_total_budget_cny", self.initial_capital))
+        self.shared_idle_reserve_ratio = float(self.app_cfg.get("shared_idle_reserve_ratio", 0.05))
+        self.min_hf_shared_budget_cny = float(self.app_cfg.get("min_hf_shared_budget_cny", 25_000.0))
         self.live_broker = LocalPaperBroker("live_paper", self.initial_capital, db_path=db_path)
         self.wf_broker = LocalPaperBroker("walkforward_90d", self.initial_capital, db_path=db_path)
-        hf_budget = float(self.app_cfg.get("longport_hf_budget_cny", self.initial_capital))
+        lp_budget = float(
+            self.shared_total_budget_cny
+            if self.enable_dynamic_idle_sharing
+            else self.app_cfg.get("longport_budget_cny", self.initial_capital)
+        )
+        hf_budget = float(
+            self.shared_total_budget_cny
+            if self.enable_dynamic_idle_sharing
+            else self.app_cfg.get("longport_hf_budget_cny", self.initial_capital)
+        )
         self.hf_wf_broker = LocalPaperBroker("hf_walkforward_90d", hf_budget, db_path=db_path)
-        lp_budget = float(self.app_cfg.get("longport_budget_cny", self.initial_capital))
         if runtime_dir is not None:
             self.lp_broker = LongPortPaperBroker(
                 lp_budget,
@@ -314,18 +336,19 @@ class PaperTradingDaemon:
         self.hf_wf_broker.reset_account(self.hf_wf_broker.initial_capital_cny, start_date=start_dt_s)
 
         # Replay exact causal hourly fills inside the 90-session window through LocalPaperBroker!
-        # Re-run a clean 90-session slice starting from 100% cash at `start_dt_s`:
-        from ah_quant.strategy.intraday_hf_t0 import HF_AXIS_OF, HF_BEAR_SYMBOLS, HF_HK_BULL_SYMBOLS, load_hf_hourly_bars
-
         raw_60 = {s: load_hf_hourly_bars(s, provider=self.provider, allow_live_topup=False) for s in HF_SYMBOLS}
         master_idx = raw_60["7226.HK"].index
-        feats = {s: self.hf_strategy.compute_symbol_features(raw_60[s], is_bear=(s in HF_BEAR_SYMBOLS)) for s in HF_SYMBOLS}
+        feats = {
+            s: self.hf_strategy.compute_symbol_features(raw_60[s], is_bear=(s in HF_BEAR_SYMBOLS), symbol=s)
+            for s in HF_SYMBOLS
+        }
         sc_m = pd.DataFrame({s: feats[s]["score"].reindex(master_idx).ffill().fillna(0.0) for s in HF_SYMBOLS})
         vol_m = pd.DataFrame({s: feats[s]["ann_vol"].reindex(master_idx).ffill().fillna(0.35) for s in HF_SYMBOLS})
         momm_m = pd.DataFrame({s: feats[s]["mom_mid"].reindex(master_idx).ffill().fillna(0.0) for s in HF_SYMBOLS})
         emam_m = pd.DataFrame({s: feats[s]["ema_mid"].reindex(master_idx).ffill().bfill() for s in HF_SYMBOLS})
         emas_m = pd.DataFrame({s: feats[s]["ema_slow"].reindex(master_idx).ffill().bfill() for s in HF_SYMBOLS})
         er_m = pd.DataFrame({s: feats[s]["er"].reindex(master_idx).ffill().fillna(0.0) for s in HF_SYMBOLS})
+        cmf_m = pd.DataFrame({s: feats[s]["cmf"].reindex(master_idx).ffill().fillna(0.0) for s in HF_SYMBOLS})
         rsi_m = pd.DataFrame({s: feats[s]["rsi"].reindex(master_idx).ffill().fillna(50.0) for s in HF_SYMBOLS})
         stop_m = pd.DataFrame({s: feats[s]["stop"].reindex(master_idx).ffill().fillna(0.0) for s in HF_SYMBOLS})
         c_raw = pd.DataFrame({s: feats[s]["close"].reindex(master_idx) for s in HF_SYMBOLS})
@@ -345,7 +368,7 @@ class PaperTradingDaemon:
         cur_day = ""
         last_regime = "HF_GLOBAL_BULL_TURBO"
 
-        for i in range(max(c_cfg.slow_hours, start_bar_i), len(master_idx) - 1):
+        for i in range(max(180, start_bar_i), len(master_idx) - 1):
             ts_bar = master_idx[i]
             ts_next = master_idx[i + 1]
             d_bar = str(ts_bar.date())
@@ -388,58 +411,49 @@ class PaperTradingDaemon:
             if ((i - start_bar_i) % c_cfg.rebalance_interval_hours == 0) or stopped_any:
                 cands = []
                 for s in HF_SYMBOLS:
-                    if cd[s] > 0 or not bool(traded_m[s].iat[i + 1]):
+                    if not bool(traded_m[s].iat[i + 1]):
                         continue
-                    sc = float(sc_m[s].iat[i])
-                    c_px = px_now_map[s]
-                    is_bear = s in HF_BEAR_SYMBOLS
-                    bonus = 0.08 if s in held_pos else 0.0
-                    if s not in held_pos and float(rsi_m[s].iat[i]) > c_cfg.max_entry_rsi:
-                        continue
-                    if (
-                        (sc + bonus) > (0.08 if is_bear else 0.03)
-                        and float(momm_m[s].iat[i]) > (0.02 if is_bear else 0.0)
-                        and c_px > float(emam_m[s].iat[i])
-                        and c_px > float(emas_m[s].iat[i])
-                        and float(er_m[s].iat[i]) >= (0.18 if is_bear else 0.12)
-                    ):
-                        cands.append((sc + bonus, s))
+                    qual, adj_sc = self.hf_strategy._qualifies_candidate(
+                        is_bear=(s in HF_BEAR_SYMBOLS),
+                        is_held=(s in held_pos),
+                        in_cooldown=(cd[s] > 0),
+                        above_stop=True,
+                        score=float(sc_m[s].iat[i]),
+                        mom_mid=float(momm_m[s].iat[i]),
+                        price=px_now_map[s],
+                        ema_mid=float(emam_m[s].iat[i]),
+                        ema_slow=float(emas_m[s].iat[i]),
+                        trend_r2=float(er_m[s].iat[i]),
+                        cmf=float(cmf_m[s].iat[i]),
+                        rsi=float(rsi_m[s].iat[i]),
+                    )
+                    if qual:
+                        cands.append((adj_sc, s))
                 cands.sort(reverse=True)
-                chosen = []
-                used_axes = set()
-                hk_cnt = 0
-                for _, s in cands:
-                    ax = HF_AXIS_OF[s]
-                    if ax in used_axes:
-                        continue
-                    if s in HF_HK_BULL_SYMBOLS:
-                        if hk_cnt >= 1:
-                            continue
-                        hk_cnt += 1
-                    used_axes.add(ax)
-                    chosen.append(s)
-                    if len(chosen) >= c_cfg.top_k:
-                        break
+                sum_now = self.hf_wf_broker.get_account_summary(px_now_map, fx, as_of_date=d_bar)
+                eq_hkd = sum_now.total_equity_cny / max(fx, 0.5)
+                eff_top_k = 1 if eq_hkd < c_cfg.single_slot_equity_threshold_hkd else c_cfg.top_k
+                chosen = self.hf_strategy._select_orthogonal_axes(cands, eff_top_k)
 
                 last_regime = (
                     "HF_BEAR_CRASH_SNIPER"
                     if (chosen and all(s in HF_BEAR_SYMBOLS for s in chosen))
                     else ("HF_GLOBAL_BULL_TURBO" if chosen else "HF_CASH_STANDBY")
                 )
-                sum_now = self.hf_wf_broker.get_account_summary(px_now_map, fx, as_of_date=d_bar)
-                eq_hkd = sum_now.total_equity_cny / max(fx, 0.5)
                 target_w = {s: 0.0 for s in HF_SYMBOLS}
                 if chosen:
                     inv_v = {s: 1.0 / float(vol_m[s].iat[i]) for s in chosen}
                     sum_iv = sum(inv_v.values())
                     raw_w = np.array([inv_v[s] / sum_iv for s in chosen])
-                    cov_sub = ret_m[chosen].iloc[max(0, i - 90) : i + 1].cov().to_numpy() * 1592.5
+                    cov_sub = ret_m[chosen].iloc[max(0, i - 72) : i + 1].cov().to_numpy() * HF_ANNUAL_BARS
                     p_vol = float(np.sqrt(max(float(raw_w @ np.nan_to_num(cov_sub) @ raw_w), 0.01)))
                     gross = min(0.95, c_cfg.target_annual_vol / max(p_vol, 0.10))
+                    boost = 1.30 if eff_top_k == 1 else 1.0
                     for idx_s, s in enumerate(chosen):
-                        cap_w = c_cfg.max_bear_weight if s in HF_BEAR_SYMBOLS else c_cfg.max_bull_weight
+                        cap_w = min(0.85, (c_cfg.max_bear_weight if s in HF_BEAR_SYMBOLS else c_cfg.max_bull_weight) * boost)
                         target_w[s] = min(cap_w, gross * float(raw_w[idx_s]))
 
+                min_ord_hkd = min(c_cfg.min_trade_notional_hkd, eq_hkd * 0.20)
                 for s, p_obj in list(held_pos.items()):
                     if not bool(traded_m[s].iat[i + 1]):
                         continue
@@ -461,7 +475,7 @@ class PaperTradingDaemon:
                         px_o = float(open_m[s].iat[i + 1])
                         tgt_q = int((eq_hkd * tw) // (px_o * 100)) * 100
                         sell_q = ((p_obj.total_qty - tgt_q) // 100) * 100
-                        if sell_q >= 100:
+                        if sell_q >= 100 and sell_q * px_o >= min_ord_hkd:
                             self.hf_wf_broker.place_order(
                                 symbol=s,
                                 side="SELL",
@@ -484,7 +498,7 @@ class PaperTradingDaemon:
                         px_i = float(open_m[s].iat[i + 1])
                         tgt_q = int((eq_hkd * 0.985 * tw) // (px_i * 100)) * 100
                         buy_q = ((tgt_q - cur_q) // 100) * 100
-                        if buy_q >= 100:
+                        if buy_q >= 100 and (cur_q == 0 or buy_q * px_i >= min_ord_hkd):
                             self.hf_wf_broker.place_order(
                                 symbol=s,
                                 side="BUY",
@@ -669,6 +683,25 @@ class PaperTradingDaemon:
         lp_submitted = []
         lp_chased = []
         lp_stopped = []
+        hf_submitted = []
+        hf_chased = []
+        hf_stopped = []
+        hf_regime = "HF_DISABLED"
+        shared_quota_info: Optional[DynamicIdleQuota] = None
+        hf_already_synced_via_recall = False
+        is_prod_runtime = (self.runtime_dir.resolve() == RUNTIME_DIR.resolve())
+
+        hf_enabled_on_lp = bool(
+            self.enable_hf_engine
+            and self.app_cfg.get("broker_mode") == "longport"
+            and self.lp_hf_broker.is_configured()
+            and hasattr(self.lp_broker, "_trade_ctx")
+        )
+        if hf_enabled_on_lp and not is_prod_runtime:
+            # Propagate test-injected mocks on `self.lp_broker` so isolated unit tests never hit live cloud APIs!
+            self.lp_hf_broker._trade_ctx = self.lp_broker._trade_ctx
+            self.lp_hf_broker.fetch_hk_quotes = self.lp_broker.fetch_hk_quotes
+
         if self.app_cfg.get("broker_mode") == "longport" and self.lp_broker.is_configured():
             try:
                 lp_orders_now = self.lp_broker.get_orders(fx_hkdcny=fx)
@@ -694,15 +727,16 @@ class PaperTradingDaemon:
                     live_prices, fx, sleeve_equity_cny=lp_summary_now.total_equity_cny
                 )
                 lp_cur_canon_pos: Dict[str, int] = {}
+                lp_occupied_offensive_cny = 0.0
                 for p in lp_positions_now:
                     if p.symbol == LP_CASH_ANCHOR_SYMBOL:
                         continue
+                    lp_occupied_offensive_cny += float(p.market_value_cny)
                     c_sym = LP_TO_CANONICAL_SYMBOL.get(p.symbol)
                     if c_sym:
                         lp_cur_canon_pos[c_sym] = p.total_qty
 
-                # Pre-selection HKD Chandelier stop cascade: exclude canonical symbols whose HKEx proxy is below stop
-                # so `build_live_rebalance_plan` automatically cascades to the next qualified candidate!
+                # Pre-selection HKD Chandelier stop cascade
                 hk_stops_map = compute_hk_proxy_chandelier_stops(self.provider)
                 hk_px_map = self.lp_broker.fetch_hk_prices(
                     [s for s in LP_SYMBOL_META if s != LP_CASH_ANCHOR_SYMBOL]
@@ -738,6 +772,12 @@ class PaperTradingDaemon:
 
                 active_open_orders = [o for o in lp_orders_now if o["status"] == "PENDING_OPEN"]
                 has_active_lp_orders = len(active_open_orders) > 0
+                pending_off_buy_cny = sum(
+                    float(o.get("remaining_notional_cny", abs(float(o["net_cash_delta_cny"]))))
+                    for o in active_open_orders
+                    if o["side"] == "BUY" and o["symbol"] != LP_CASH_ANCHOR_SYMBOL
+                )
+                lp_occupied_offensive_cny += pending_off_buy_cny
                 has_superseded_preopen = (
                     (not hk_open)
                     and (not in_midday_break)
@@ -778,7 +818,7 @@ class PaperTradingDaemon:
                 )
 
                 has_pending_followup = bool(d_state.get("lp_pending_rebalance_followup", False))
-                if (
+                lp_rebalance_due = bool(
                     is_uninvested_bootstrap
                     or is_scheduled_rebalance
                     or has_pending_followup
@@ -786,7 +826,69 @@ class PaperTradingDaemon:
                     or needs_budget_resize
                     or has_superseded_preopen
                     or has_incomplete_preopen
-                ):
+                )
+
+                # Optional Single-Account Dynamic Idle-Budget Sharing + Pre-Emptive Priority Recall (`优先收回`)
+                if self.enable_dynamic_idle_sharing and hf_enabled_on_lp:
+                    hf_px_pre = self.lp_hf_broker.fetch_hk_prices(list(HF_LP_SYMBOL_META.keys()))
+                    hf_sum_pre = self.lp_hf_broker.get_account_summary(hf_px_pre, fx)
+                    hf_pos_pre = self.lp_hf_broker.get_positions(
+                        hf_px_pre, fx, sleeve_equity_cny=max(hf_sum_pre.total_equity_cny, 1.0)
+                    )
+                    hf_mv_pre_cny = sum(float(p.market_value_cny) for p in hf_pos_pre)
+                    total_shared_eq_cny = float(lp_summary_now.total_equity_cny) + float(hf_sum_pre.total_pnl_cny)
+                    tgt_off_w_a = sum(
+                        float(w) for sym_k, w in lp_plan.target_weights.items() if sym_k != DEFENSIVE_BOND_SYMBOL
+                    )
+                    shared_quota_info = compute_dynamic_idle_hf_quota(
+                        total_shared_equity_cny=total_shared_eq_cny,
+                        engine_a_occupied_offensive_cny=lp_occupied_offensive_cny,
+                        engine_a_target_offensive_weight=tgt_off_w_a,
+                        engine_a_rebalance_due=lp_rebalance_due,
+                        hf_current_mv_cny=hf_mv_pre_cny,
+                        reserve_ratio=self.shared_idle_reserve_ratio,
+                        min_hf_budget_cny=self.min_hf_shared_budget_cny,
+                    )
+                    self.lp_broker.set_delegated_hf_budget(shared_quota_info.hf_quota_cny)
+                    self.lp_hf_broker.set_dynamic_working_budget(shared_quota_info.hf_quota_cny)
+
+                    # Pre-emptive Priority Recall: release Engine B T+0 capital FIRST when Engine A needs cash!
+                    if shared_quota_info.need_priority_recall:
+                        now_iso_pre = now_dt.isoformat(timespec="seconds")
+                        active_hf_cd_pre = {
+                            sym
+                            for sym, exp_ts in (d_state.get("hf_stop_cooldown") or {}).items()
+                            if str(exp_ts) >= now_iso_pre
+                        }
+                        hf_recall_plan = self.hf_strategy.build_live_hf_plan(
+                            live_prices_hkd=hf_px_pre,
+                            current_positions={p.symbol: p.total_qty for p in hf_pos_pre},
+                            portfolio_equity_cny=shared_quota_info.hf_quota_cny,
+                            fx_hkdcny=fx,
+                            cooldown_symbols=active_hf_cd_pre,
+                            current_drawdown_pct=hf_sum_pre.max_drawdown_pct,
+                            provider=self.provider,
+                            allow_live_topup=is_prod_runtime,
+                        )
+                        hf_regime = hf_recall_plan.market_regime
+                        hf_submitted = [
+                            r.to_dict()
+                            for r in self.lp_hf_broker.sync_hf_target_weights(
+                                hf_recall_plan.target_weights,
+                                hf_recall_plan.stop_prices_hkd,
+                                fx,
+                                today_s,
+                                cooldown_symbols=active_hf_cd_pre,
+                            )
+                        ]
+                        d_state["hf_pending_rebalance_followup"] = bool(self.lp_hf_broker.last_sync_has_deferred_buys)
+                        d_state["last_hf_rebalance_ts"] = now_iso_pre
+                        hf_already_synced_via_recall = True
+                else:
+                    self.lp_broker.set_delegated_hf_budget(0.0)
+                    self.lp_hf_broker.set_dynamic_working_budget(None)
+
+                if lp_rebalance_due:
                     lp_submitted = [
                         r.to_dict()
                         for r in self.lp_broker.sync_target_weights(
@@ -805,22 +907,8 @@ class PaperTradingDaemon:
                 self.notifier.notify_system_alert(str(lp_exc), "长桥OpenAPI同步异常")
 
         # ==================== ENGINE B: HIGH-FREQUENCY BI-DIRECTIONAL T+0 SLEEVE ====================
-        hf_submitted = []
-        hf_chased = []
-        hf_stopped = []
-        hf_regime = "HF_DISABLED"
-        if (
-            self.enable_hf_engine
-            and self.app_cfg.get("broker_mode") == "longport"
-            and self.lp_hf_broker.is_configured()
-            and hasattr(self.lp_broker, "_trade_ctx")
-        ):
+        if hf_enabled_on_lp:
             try:
-                is_prod_runtime = (self.runtime_dir.resolve() == RUNTIME_DIR.resolve())
-                if not is_prod_runtime:
-                    # Propagate any test-injected mocks on `self.lp_broker` so isolated unit tests never hit live cloud APIs!
-                    self.lp_hf_broker._trade_ctx = self.lp_broker._trade_ctx
-                    self.lp_hf_broker.fetch_hk_quotes = self.lp_broker.fetch_hk_quotes
                 hf_orders_now = self.lp_hf_broker.get_orders(fx_hkdcny=fx)
                 self.notifier.detect_and_notify_fills(hf_orders_now, "长桥模拟盘·高频T+0专户 (Engine B)")
 
@@ -833,24 +921,41 @@ class PaperTradingDaemon:
                         hf_stopped.append(hsr.to_dict())
 
                 now_iso_s = now_dt.isoformat(timespec="seconds")
+
+                def _ts_is_active(ts_val: object) -> bool:
+                    raw = str(ts_val or "").strip()
+                    if not raw:
+                        return False
+                    try:
+                        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                        ref = now_dt if parsed.tzinfo is None else dt.datetime.now(parsed.tzinfo)
+                        return parsed >= ref
+                    except Exception:
+                        return raw >= now_iso_s
+
                 d_state["hf_stop_cooldown"] = {
                     sym: exp_ts
                     for sym, exp_ts in (d_state.get("hf_stop_cooldown") or {}).items()
-                    if str(exp_ts) >= now_iso_s
+                    if _ts_is_active(exp_ts)
                 }
                 active_hf_cd = set(d_state["hf_stop_cooldown"].keys())
 
                 hf_px_map = self.lp_hf_broker.fetch_hk_prices(list(HF_LP_SYMBOL_META.keys()))
                 hf_summary = self.lp_hf_broker.get_account_summary(hf_px_map, fx)
+                eff_hf_plan_equity_cny = (
+                    shared_quota_info.hf_quota_cny
+                    if (self.enable_dynamic_idle_sharing and shared_quota_info is not None)
+                    else hf_summary.total_equity_cny
+                )
                 hf_positions = self.lp_hf_broker.get_positions(
-                    hf_px_map, fx, sleeve_equity_cny=hf_summary.total_equity_cny
+                    hf_px_map, fx, sleeve_equity_cny=max(eff_hf_plan_equity_cny, 1.0)
                 )
                 hf_cur_pos = {p.symbol: p.total_qty for p in hf_positions}
 
                 hf_plan = self.hf_strategy.build_live_hf_plan(
                     live_prices_hkd=hf_px_map,
                     current_positions=hf_cur_pos,
-                    portfolio_equity_cny=hf_summary.total_equity_cny,
+                    portfolio_equity_cny=eff_hf_plan_equity_cny,
                     fx_hkdcny=fx,
                     cooldown_symbols=active_hf_cd,
                     current_drawdown_pct=hf_summary.max_drawdown_pct,
@@ -859,53 +964,106 @@ class PaperTradingDaemon:
                 )
                 hf_regime = hf_plan.market_regime
 
-                active_hf_open = [o for o in hf_orders_now if o["status"] == "PENDING_OPEN"]
-                expected_hf_syms = {s for s, w in hf_plan.target_weights.items() if w > 0.01}
-                has_hf_superseded = (
-                    (not hk_open)
-                    and (not in_midday_break)
-                    and any(
-                        o["side"] == "BUY"
-                        and o.get("raw_status") in PREOPEN_UNREPORTED_STATUSES
-                        and o["symbol"] not in expected_hf_syms
-                        for o in active_hf_open
-                    )
-                )
-
-                last_hf_ts_str = str(d_state.get("last_hf_rebalance_ts", "") or "")
-                hours_elapsed = 999.0
-                if last_hf_ts_str:
-                    try:
-                        hours_elapsed = (now_dt - dt.datetime.fromisoformat(last_hf_ts_str)).total_seconds() / 3600.0
-                    except Exception:
-                        hours_elapsed = 999.0
-
-                is_hf_bootstrap = (len(hf_positions) == 0 and len(active_hf_open) == 0 and bool(expected_hf_syms))
-                is_hf_intraday_due = (hk_open and hours_elapsed >= float(self.hf_strategy.cfg.rebalance_interval_hours))
-                has_hf_followup = bool(d_state.get("hf_pending_rebalance_followup", False))
-
-                if (
-                    is_hf_bootstrap
-                    or is_hf_intraday_due
-                    or has_hf_followup
-                    or bool(hf_stopped)
-                    or has_hf_superseded
-                ):
-                    hf_submitted = [
-                        r.to_dict()
-                        for r in self.lp_hf_broker.sync_hf_target_weights(
-                            hf_plan.target_weights,
-                            hf_plan.stop_prices_hkd,
-                            fx,
-                            today_s,
-                            cooldown_symbols=active_hf_cd,
+                if not hf_already_synced_via_recall:
+                    active_hf_open = [o for o in hf_orders_now if o["status"] == "PENDING_OPEN"]
+                    expected_hf_syms = {
+                        s
+                        for s, w in hf_plan.target_weights.items()
+                        if w > 0.01
+                        and s not in active_hf_cd
+                        and (
+                            hf_px_map.get(s, 0.0) <= 0
+                            or hf_plan.stop_prices_hkd.get(s, 0.0) <= 0
+                            or hf_px_map[s] >= hf_plan.stop_prices_hkd[s]
                         )
-                    ]
-                    d_state["hf_pending_rebalance_followup"] = bool(self.lp_hf_broker.last_sync_has_deferred_buys)
-                    if is_hf_intraday_due or (is_hf_bootstrap and len(hf_submitted) > 0):
-                        d_state["last_hf_rebalance_ts"] = now_iso_s
+                    }
+                    has_hf_superseded = (
+                        (not hk_open)
+                        and (not in_midday_break)
+                        and any(
+                            o["side"] == "BUY"
+                            and o.get("raw_status") in PREOPEN_UNREPORTED_STATUSES
+                            and o["symbol"] not in expected_hf_syms
+                            for o in active_hf_open
+                        )
+                    )
+                    pending_hf_buy_cny = sum(
+                        float(o.get("remaining_notional_cny", abs(float(o["net_cash_delta_cny"]))))
+                        for o in active_hf_open
+                        if o["side"] == "BUY"
+                    )
+                    needs_hf_budget_resize = (not hf_positions and pending_hf_buy_cny > max(float(eff_hf_plan_equity_cny), self.lp_hf_broker.budget_cny) * 1.02)
+
+                    has_hf_incomplete_preopen = False
+                    if (not hk_open) and (not in_midday_break):
+                        eq_cny_hf = max(float(eff_hf_plan_equity_cny), 1.0)
+                        safe_fx_hf = max(float(fx), 0.5)
+                        open_buy_cny_by_sym: Dict[str, float] = {}
+                        open_preopen_syms: set[str] = set()
+                        for o in active_hf_open:
+                            if o["side"] == "BUY":
+                                s_o = str(o["symbol"])
+                                open_buy_cny_by_sym[s_o] = open_buy_cny_by_sym.get(s_o, 0.0) + float(
+                                    o.get("remaining_notional_cny", abs(float(o["net_cash_delta_cny"])))
+                                )
+                                if o.get("raw_status") in PREOPEN_UNREPORTED_STATUSES:
+                                    open_preopen_syms.add(s_o)
+                        for s_exp in expected_hf_syms:
+                            tw_exp = float(hf_plan.target_weights.get(s_exp, 0.0))
+                            px_exp = float(hf_px_map.get(s_exp, 0.0))
+                            lot_exp = HF_LP_SYMBOL_META[s_exp].lot_size
+                            min_lot_cny = px_exp * lot_exp * safe_fx_hf if px_exp > 0 else 0.0
+                            tgt_cny = eq_cny_hf * 0.985 * tw_exp
+                            if min_lot_cny > 0 and tgt_cny < min_lot_cny:
+                                continue
+                            held_cny = hf_cur_pos.get(s_exp, 0) * px_exp * safe_fx_hf
+                            tot_committed_w = (held_cny + open_buy_cny_by_sym.get(s_exp, 0.0)) / eq_cny_hf
+                            if hf_cur_pos.get(s_exp, 0) <= 0 and open_buy_cny_by_sym.get(s_exp, 0.0) <= 0:
+                                has_hf_incomplete_preopen = True
+                                break
+                            if s_exp in open_preopen_syms and abs(tw_exp * 0.985 - tot_committed_w) >= 0.088:
+                                has_hf_incomplete_preopen = True
+                                break
+
+                    last_hf_ts_str = str(d_state.get("last_hf_rebalance_ts", "") or "")
+                    hours_elapsed = 999.0
+                    if last_hf_ts_str:
+                        try:
+                            parsed_last = dt.datetime.fromisoformat(last_hf_ts_str.replace("Z", "+00:00"))
+                            ref_now = now_dt if parsed_last.tzinfo is None else dt.datetime.now(parsed_last.tzinfo)
+                            hours_elapsed = (ref_now - parsed_last).total_seconds() / 3600.0
+                        except Exception:
+                            hours_elapsed = 999.0
+
+                    is_hf_bootstrap = (len(hf_positions) == 0 and len(active_hf_open) == 0 and bool(expected_hf_syms))
+                    is_hf_intraday_due = (hk_open and hours_elapsed >= float(self.hf_strategy.cfg.rebalance_interval_hours))
+                    has_hf_followup = bool(d_state.get("hf_pending_rebalance_followup", False))
+
+                    if (
+                        is_hf_bootstrap
+                        or is_hf_intraday_due
+                        or has_hf_followup
+                        or bool(hf_stopped)
+                        or has_hf_superseded
+                        or needs_hf_budget_resize
+                        or has_hf_incomplete_preopen
+                    ):
+                        hf_submitted = [
+                            r.to_dict()
+                            for r in self.lp_hf_broker.sync_hf_target_weights(
+                                hf_plan.target_weights,
+                                hf_plan.stop_prices_hkd,
+                                fx,
+                                today_s,
+                                cooldown_symbols=active_hf_cd,
+                            )
+                        ]
+                        d_state["hf_pending_rebalance_followup"] = bool(self.lp_hf_broker.last_sync_has_deferred_buys)
+                        if is_hf_intraday_due or ((is_hf_bootstrap or has_hf_incomplete_preopen) and len(hf_submitted) > 0):
+                            d_state["last_hf_rebalance_ts"] = now_iso_s
             except Exception as hf_exc:
                 hf_submitted = [{"error": str(hf_exc)}]
+                self.notifier.notify_system_alert(str(hf_exc), "长桥高频T+0专户同步异常")
 
         self._save_daemon_state(d_state)
 
@@ -913,6 +1071,10 @@ class PaperTradingDaemon:
             "daemon_status": "RUNNING",
             "broker_mode": self.app_cfg.get("broker_mode", "local_paper"),
             "dual_engine_active": bool(self.enable_hf_engine),
+            "dynamic_idle_sharing_active": bool(self.enable_dynamic_idle_sharing),
+            "shared_hf_quota_cny": shared_quota_info.hf_quota_cny if shared_quota_info else 0.0,
+            "priority_recall_triggered": bool(shared_quota_info.need_priority_recall) if shared_quota_info else False,
+            "combined_gross_exposure_pct": shared_quota_info.combined_gross_exposure_pct if shared_quota_info else 0.0,
             "last_heartbeat": now_dt.isoformat(timespec="seconds"),
             "cn_market_open": cn_open,
             "hk_market_open": hk_open,
@@ -925,13 +1087,19 @@ class PaperTradingDaemon:
             "breadth_pct": plan.breadth_pct,
             "swept_orders_count": len(swept_orders),
             "pending_orders_count": len(self.live_broker.get_orders(status="PENDING_OPEN")),
-            "longport_new_orders": len(lp_submitted),
+            "longport_new_orders": len([x for x in lp_submitted if "error" not in x]),
             "longport_chased_orders": len(lp_chased),
             "longport_stopped_orders": len(lp_stopped),
-            "hf_new_orders": len(hf_submitted),
+            "hf_new_orders": len([x for x in hf_submitted if "error" not in x]),
             "hf_chased_orders": len(hf_chased),
             "hf_stopped_orders": len(hf_stopped),
         }
+        lp_errs = [str(x["error"]) for x in lp_submitted if "error" in x]
+        hf_errs = [str(x["error"]) for x in hf_submitted if "error" in x]
+        if lp_errs:
+            status_payload["longport_error"] = lp_errs[0]
+        if hf_errs:
+            status_payload["hf_error"] = hf_errs[0]
         atomic_write_json(self.heartbeat_path, status_payload)
         return status_payload
 

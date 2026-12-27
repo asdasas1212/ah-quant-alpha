@@ -21,9 +21,10 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
+import os
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -33,6 +34,125 @@ from ah_quant.universe import ASSET_BY_SYMBOL, DEFENSIVE_BOND_SYMBOL
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 AUDIT_LOG_PATH = PROJECT_ROOT / "data" / "runtime" / "audit_trail.jsonl"
+
+LIVE_TRADING_ARM_ENV_VAR = "AH_LIVE_TRADING_ARMED"
+LIVE_TRADING_ARM_TOKEN = "YES_I_CONFIRM_LIVE"
+
+
+def is_live_trading_armed(configured_env: str = "paper") -> bool:
+    """
+    Production Dual-Key Safety Gate:
+    Returns True ONLY when BOTH:
+      1. Configuration explicitly requests `"live"` (`configured_env.lower() == "live"`), AND
+      2. Process environment explicitly carries `AH_LIVE_TRADING_ARMED=YES_I_CONFIRM_LIVE`.
+    """
+    env_mode = str(configured_env or "paper").strip().lower()
+    env_token = os.getenv(LIVE_TRADING_ARM_ENV_VAR, "").strip()
+    return bool(env_mode == "live" and env_token == LIVE_TRADING_ARM_TOKEN)
+
+
+def verify_dual_key_broker_channel(
+    broker_name: str,
+    configured_env: str,
+    detected_channels: List[str],
+    is_paper_channel_fn: Optional[Callable[[str], bool]] = None,
+    log_path: Optional[Path] = None,
+) -> str:
+    """
+    Enforce strict dual-key Paper vs Live physical channel isolation:
+    - Default (`configured_env != "live"`): strictly locks to `"paper"` channels. Even if
+      `AH_LIVE_TRADING_ARMED` is set, non-paper channels are hard-blocked and audited.
+    - `"live"` requested without `AH_LIVE_TRADING_ARMED=YES_I_CONFIRM_LIVE` (or invalid `configured_env`):
+      hard-blocks ALL order operations and records `BROKER_CHANNEL_BLOCKED` audit event.
+    - `"live"` dual-armed (`configured_env == "live"` AND `AH_LIVE_TRADING_ARMED == "YES_I_CONFIRM_LIVE"`):
+      permits genuine live channels while blocking accidental paper-channel mismatch.
+    """
+    mode = str(configured_env or "paper").strip().lower() or "paper"
+    check_paper = is_paper_channel_fn or (lambda ch: "paper" in str(ch).lower())
+    env_armed = os.getenv(LIVE_TRADING_ARM_ENV_VAR, "").strip() == LIVE_TRADING_ARM_TOKEN
+    clean_channels = [str(c).strip() for c in detected_channels if str(c).strip()]
+
+    if mode not in ("paper", "live"):
+        append_audit_event(
+            "BROKER_CHANNEL_BLOCKED",
+            {
+                "broker": broker_name,
+                "configured_env": mode,
+                "env_armed": env_armed,
+                "detected_channels": clean_channels,
+                "reason": f"Invalid broker_env '{mode}' (expected 'paper' or 'live')",
+            },
+            log_path=log_path,
+        )
+        raise RuntimeError(f"Safety guard blocked order due to invalid broker_env: {mode}")
+
+    if mode == "paper":
+        for ch_name in clean_channels:
+            if not check_paper(ch_name):
+                append_audit_event(
+                    "BROKER_CHANNEL_BLOCKED",
+                    {
+                        "broker": broker_name,
+                        "configured_env": mode,
+                        "env_armed": env_armed,
+                        "detected_channels": clean_channels,
+                        "reason": f"Non-paper channel '{ch_name}' blocked under paper-locked mode",
+                    },
+                    log_path=log_path,
+                )
+                raise RuntimeError(f"Safety guard blocked order on non-paper channel: {ch_name}")
+        return clean_channels[0] if clean_channels else "lb_papertrading"
+
+    # mode == "live": require BOTH keys + genuine live channel
+    if not env_armed:
+        append_audit_event(
+            "BROKER_CHANNEL_BLOCKED",
+            {
+                "broker": broker_name,
+                "configured_env": mode,
+                "env_armed": False,
+                "detected_channels": clean_channels,
+                "reason": f"Missing {LIVE_TRADING_ARM_ENV_VAR}={LIVE_TRADING_ARM_TOKEN} dual-key confirmation",
+            },
+            log_path=log_path,
+        )
+        raise RuntimeError(
+            f"Safety guard blocked live trading on {broker_name}: dual-key gate requires "
+            f"config env=='live' AND {LIVE_TRADING_ARM_ENV_VAR}=='{LIVE_TRADING_ARM_TOKEN}'"
+        )
+
+    if not clean_channels:
+        append_audit_event(
+            "BROKER_CHANNEL_BLOCKED",
+            {
+                "broker": broker_name,
+                "configured_env": mode,
+                "env_armed": True,
+                "detected_channels": [],
+                "reason": "Empty broker account channel returned in live mode",
+            },
+            log_path=log_path,
+        )
+        raise RuntimeError(f"Safety guard blocked live trading on {broker_name}: could not verify live account channel")
+
+    for ch_name in clean_channels:
+        if check_paper(ch_name):
+            append_audit_event(
+                "BROKER_CHANNEL_BLOCKED",
+                {
+                    "broker": broker_name,
+                    "configured_env": mode,
+                    "env_armed": True,
+                    "detected_channels": clean_channels,
+                    "reason": f"Paper channel '{ch_name}' detected while armed for live mode",
+                },
+                log_path=log_path,
+            )
+            raise RuntimeError(
+                f"Safety guard blocked channel mismatch: armed for live trading, but connected to paper channel '{ch_name}'"
+            )
+
+    return clean_channels[0]
 
 
 @dataclass(frozen=True)
@@ -182,6 +302,8 @@ class PreTradeRiskGuardian:
         free_cash_cny: float,
         total_equity_cny: float,
         broker_channel_verified: bool = True,
+        broker_env: str = "paper",
+        account_available_cash_hkd: Optional[float] = None,
     ) -> List[RiskGateStatus]:
         non_cash = [a for a in allocation if a.get("category") not in ("BOND", "CASH")]
         max_single = max((float(a.get("weight_pct", 0.0)) for a in non_cash), default=0.0)
@@ -194,22 +316,39 @@ class PreTradeRiskGuardian:
         top_sec_name = max(sec_totals.keys(), key=lambda k: sec_totals[k]) if sec_totals else "NONE"
 
         mult, dd_note = self.risk_budget_multiplier(max_drawdown_pct, daily_return_pct)
+        has_margin_debt = account_available_cash_hkd is not None and float(account_available_cash_hkd) < -1.0
+        zero_margin_ok = (free_cash_cny >= -1.0) and (not has_margin_debt)
+        zero_margin_detail = (
+            f"融资负债 HK${float(account_available_cash_hkd):,.0f}"
+            if has_margin_debt
+            else f"预留 ¥{max(0.0, free_cash_cny):,.0f}"
+        )
+
+        mode_u = str(broker_env or "paper").strip().lower()
+        if mode_u == "live":
+            dual_armed = is_live_trading_armed("live") and broker_channel_verified
+            ch_passed = dual_armed
+            ch_detail = "LIVE DUAL-KEY ARMED" if dual_armed else "LIVE BLOCKED (UNARMED)"
+        else:
+            ch_passed = bool(broker_channel_verified and mode_u == "paper")
+            ch_detail = "PAPER ONLY" if ch_passed else f"BLOCKED ({mode_u.upper()})"
+
         return [
             RiskGateStatus(
                 "ZERO_MARGIN_CASH",
                 "零融资现金约束",
-                free_cash_cny >= -1.0,
-                f"预留 ¥{max(0.0, free_cash_cny):,.0f}",
+                zero_margin_ok,
+                zero_margin_detail,
             ),
             RiskGateStatus(
                 "SINGLE_NAME_CAP",
-                "单标的上限 ≤32%",
+                f"单标的上限 ≤{int(round(self.limits.max_single_weight * 100))}%",
                 max_single <= self.limits.max_single_weight * 100.0 + 0.5,
                 f"最高 {max_single:.1f}%",
             ),
             RiskGateStatus(
                 "SECTOR_CROWDING_CAP",
-                "单赛道上限 ≤62%",
+                f"单赛道上限 ≤{int(round(self.limits.max_sector_weight * 100))}%",
                 max_sec <= self.limits.max_sector_weight * 100.0 + 0.5,
                 f"{top_sec_name} {max_sec:.1f}%",
             ),
@@ -227,9 +366,9 @@ class PreTradeRiskGuardian:
             ),
             RiskGateStatus(
                 "PAPER_CHANNEL_ISOLATION",
-                "实盘物理隔离锁",
-                broker_channel_verified,
-                "PAPER ONLY",
+                "实盘双钥隔离门禁",
+                ch_passed,
+                ch_detail,
             ),
         ]
 
@@ -243,14 +382,24 @@ def compute_portfolio_risk_report(
     free_cash_cny: float,
     broker_channel_verified: bool = True,
     lookback_days: int = 60,
+    broker_env: str = "paper",
+    account_available_cash_hkd: Optional[float] = None,
+    limits: Optional[RiskLimits] = None,
 ) -> dict:
     """
     Compute full institutional ex-ante portfolio risk report (VaR, CVaR, Volatility,
     Benchmark Beta, Diversification Ratio, Pairwise Correlation Matrix, and 6 Risk Gates).
     """
-    guardian = PreTradeRiskGuardian()
+    guardian = PreTradeRiskGuardian(limits=limits)
     gates = guardian.evaluate_gates(
-        allocation, daily_return_pct, max_drawdown_pct, free_cash_cny, total_equity_cny, broker_channel_verified
+        allocation,
+        daily_return_pct,
+        max_drawdown_pct,
+        free_cash_cny,
+        total_equity_cny,
+        broker_channel_verified=broker_channel_verified,
+        broker_env=broker_env,
+        account_available_cash_hkd=account_available_cash_hkd,
     )
 
     def _empty_report() -> dict:

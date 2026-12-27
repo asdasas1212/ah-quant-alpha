@@ -280,6 +280,7 @@ class AHStructuralAlphaStrategy:
         cooldown_symbols: Optional[set[str]] = None,
         extra_friction_by_symbol: Optional[Dict[str, float]] = None,
         open_df: Optional[pd.DataFrame] = None,
+        reserved_for_hf_cny: float = 0.0,
     ) -> RebalancePlan:
         """
         Compute live target portfolio weights & integer-lot executable orders
@@ -373,7 +374,8 @@ class AHStructuralAlphaStrategy:
             for sym in target_weights:
                 target_weights[sym] = target_weights[sym] / tot_risk_w * risk_cap
 
-        rem_w = max(0.0, 1.0 - sum(target_weights.values()))
+        reserved_ratio = min(0.95, max(0.0, float(reserved_for_hf_cny)) / max(portfolio_equity_cny, 1.0))
+        rem_w = max(0.0, 1.0 - sum(target_weights.values()) - reserved_ratio)
         if rem_w > 0.01:
             target_weights[DEFENSIVE_BOND_SYMBOL] = rem_w
 
@@ -421,7 +423,7 @@ class AHStructuralAlphaStrategy:
         bond_spec = ASSET_BY_SYMBOL[DEFENSIVE_BOND_SYMBOL]
         bond_px = live_prices.get(DEFENSIVE_BOND_SYMBOL, row_by_sym[DEFENSIVE_BOND_SYMBOL].close)
         cur_bond_q = int(current_positions.get(DEFENSIVE_BOND_SYMBOL, 0))
-        free_for_bond = max(0.0, portfolio_equity_cny * 0.982 - allocated_cny)
+        free_for_bond = max(0.0, portfolio_equity_cny * 0.982 - allocated_cny - max(0.0, float(reserved_for_hf_cny)))
         bond_lot_cny = bond_px * bond_spec.lot_size
         if bond_lot_cny > 0:
             cur_bond_val = cur_bond_q * bond_px

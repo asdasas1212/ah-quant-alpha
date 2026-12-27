@@ -1242,9 +1242,11 @@
       updateSessionCountdown();
 
       const isHfView = currentAccount === 'longport_hf_paper' || currentAccount === 'hf_walkforward_90d';
-      const regime = isHfView
-        ? ((data.heartbeat && data.heartbeat.hf_market_regime) || 'HF_GLOBAL_BULL_TURBO')
-        : ((data.heartbeat && data.heartbeat.market_regime) || 'STRUCTURAL_ROTATION');
+      const isDualView = currentAccount === 'dual_combined';
+      const hb = data.heartbeat || {};
+      const regime = isDualView
+        ? `${hb.market_regime || 'STRUCTURAL_ROTATION'} + ${hb.hf_market_regime || 'HF_GLOBAL_BULL_TURBO'}`
+        : (isHfView ? (hb.hf_market_regime || 'HF_GLOBAL_BULL_TURBO') : (hb.market_regime || 'STRUCTURAL_ROTATION'));
       document.getElementById('tag-regime').textContent = 'REGIME · ' + regime;
       const isOfficialLp = ['dual_combined', 'longport_paper', 'longport_hf_paper'].includes(currentAccount);
       document.getElementById('tag-broker-channel').textContent =
@@ -1255,7 +1257,10 @@
       const s = data.summary;
       const queuedCny = (data.orders || [])
         .filter(o => o.status === 'PENDING_OPEN' && o.side === 'BUY')
-        .reduce((acc, o) => acc + Math.abs(Number(o.net_cash_delta_cny || 0)), 0);
+        .reduce((acc, o) => {
+          const remVal = Number(o.remaining_notional_cny || 0);
+          return acc + (remVal > 0 ? remVal : Math.abs(Number(o.net_cash_delta_cny || 0)));
+        }, 0);
       const totEq = Math.max(Number(s.total_equity_cny || 1), 1);
       const posPct = Math.min(100, (Number(s.positions_value_cny) / totEq) * 100);
       const ordPct = Math.min(100 - posPct, (queuedCny / totEq) * 100);
@@ -1279,7 +1284,7 @@
         <div class="metric-cell">
           <div class="metric-label">最大水下回撤</div>
           <div class="metric-value ${s.max_drawdown_pct < -0.005 ? 'down' : ''}">${fmtPct(s.max_drawdown_pct)}</div>
-          <div class="metric-foot">ATR-14 吊灯止损保护已激活</div>
+          <div class="metric-foot">${isHfView ? 'ATR-30h T+0 吊灯止损已激活' : (isDualView ? 'A+B 双引擎独立吊灯止损保护' : 'ATR-14 吊灯止损保护已激活')}</div>
         </div>
         <div class="metric-cell">
           <div class="metric-label">资金部署效率</div>
@@ -1298,8 +1303,8 @@
       `;
 
       if (data.is_pre_inception_curve) {
-        document.getElementById('nav-panel-title').textContent = '策略前序90交易日实盘级基准轨迹 (新账户待下周一 09:30 开盘撮合接续)';
-        document.getElementById('nav-panel-sub').textContent = '当前官方模拟账户已完成建仓挂单预埋 · 下图展示本策略截至最新收盘日的因果走步净值与回撤表现';
+        document.getElementById('nav-panel-title').textContent = '策略前序90交易日实盘级基准轨迹 (新账户待下个交易日 09:30 开盘撮合接续)';
+        document.getElementById('nav-panel-sub').textContent = '当前官方模拟账户处于待开盘接续状态 · 下图展示对应引擎截至最新收盘日的因果走步净值与回撤表现';
       } else {
         document.getElementById('nav-panel-title').textContent = '模拟盘账户累计净值与水下回撤轨迹';
         document.getElementById('nav-panel-sub').textContent = '已扣除 A股/港股佣金、印花税、过户征费及冲击滑点 · 移动鼠标检视逐日超额 Alpha';
@@ -1312,7 +1317,8 @@
       renderPositionsTable(data.positions || []);
 
       const nonCash = (data.allocation || []).find(a => a.symbol !== 'CASH');
-      const firstSym = (nonCash && (nonCash.symbol !== 'CASH' ? nonCash.symbol : nonCash.chart_symbol)) || '600036.SH';
+      const defaultFallbackSym = isHfView ? '7266.HK' : '600036.SH';
+      const firstSym = (nonCash && (nonCash.symbol !== 'CASH' ? nonCash.symbol : nonCash.chart_symbol)) || defaultFallbackSym;
       loadKline(firstSym, (nonCash && nonCash.symbol) || firstSym);
     }
 
@@ -1357,6 +1363,11 @@
         `;
       }).join('');
 
+      const isHfAcc = currentAccount === 'longport_hf_paper' || currentAccount === 'hf_walkforward_90d';
+      const allocCaption = isHfAcc
+        ? '4大正交宏观轴互斥 · 目标波动率 24%'
+        : (currentAccount === 'dual_combined' ? 'A+B 双专户零碰撞隔离 · 协同风控' : '单赛道上限 ≤ 2 只 · 目标波动率 18%');
+
       box.innerHTML = `
         <div class="donut-row">
           <svg class="donut-svg" viewBox="0 0 100 100">
@@ -1366,7 +1377,7 @@
           <div class="donut-summary">
             <div class="metric-label">${statusText}</div>
             <div class="donut-big mono" style="margin-top:4px">${activeCount} 只核心标的</div>
-            <div class="donut-caption">单赛道上限 ≤ 2 只 · 目标波动率 18%</div>
+            <div class="donut-caption">${allocCaption}</div>
           </div>
         </div>
         <div class="alloc-list">${itemsHtml}</div>
@@ -1571,8 +1582,16 @@
       if (!attr || !box) return;
 
       let badgeHtml = `<span class="chip chip-neutral">观望回避</span>`;
-      if (attr.is_bond_anchor) badgeHtml = `<span class="chip chip-gold">国债防御锚</span>`;
-      else if (attr.trend_qualified) badgeHtml = `<span class="chip chip-up">趋势门控通过</span>`;
+      if (attr.is_bond_anchor) {
+        badgeHtml = `<span class="chip chip-gold">国债防御锚</span>`;
+      } else if (attr.engine === 'HF_T0') {
+        const dirTag = attr.direction === 'BEAR_2X' ? '反向2x' : '做多2x';
+        badgeHtml = attr.trend_qualified
+          ? `<span class="chip chip-gold">${escHtml(attr.axis || 'HF')} · ${dirTag}达标</span>`
+          : `<span class="chip chip-neutral">${escHtml(attr.axis || 'HF')} · ${dirTag}观望</span>`;
+      } else if (attr.trend_qualified) {
+        badgeHtml = `<span class="chip chip-up">趋势门控通过</span>`;
+      }
 
       const barsHtml = (attr.components || []).map(c => {
         const v = Number(c.value || 0);
@@ -1584,7 +1603,7 @@
         return `
           <div class="fbar-row">
             <div class="fbar-head">
-              <span>${c.label}</span>
+              <span>${escHtml(c.label)}</span>
               <span class="mono ${v > 0.001 ? 'gold' : (v < -0.001 ? 'down' : 'muted')}">${v >= 0 ? '+' : ''}${v.toFixed(3)}</span>
             </div>
             <div class="fbar-track">
@@ -1596,17 +1615,18 @@
       }).join('');
 
       const gatesHtml = (attr.gates || []).map(g => `
-        <div class="gate-item" title="${g.label}">
+        <div class="gate-item" title="${escHtml(g.label)}">
           <span class="gate-dot" style="background:${g.passed ? 'var(--down)' : 'var(--up)'}"></span>
-          <span>${g.label}</span>
+          <span>${escHtml(g.label)}</span>
         </div>
       `).join('');
 
+      const scoreTitle = escHtml(attr.title || '五维综合 Alpha 评分');
       box.innerHTML = `
         <div>
           <div class="attr-score-row">
             <div>
-              <div class="metric-label">五维综合 Alpha 评分</div>
+              <div class="metric-label">${scoreTitle}</div>
               <div class="mono" style="font-size:22px;font-weight:600;margin-top:3px">${attr.is_bond_anchor ? 'ANCHOR' : (attr.composite_score >= 0 ? '+' : '') + attr.composite_score.toFixed(3)}</div>
             </div>
             ${badgeHtml}
@@ -1994,7 +2014,8 @@
 
     /* ==================== VIEW 3: SCREENER ==================== */
     async function loadScreener() {
-      fetch('/api/hf_signals').then(r => r.json()).then(hfPlan => {
+      const hfSigAcc = currentAccount === 'hf_walkforward_90d' ? 'hf_walkforward_90d' : 'longport_hf_paper';
+      fetch('/api/hf_signals?account_id=' + encodeURIComponent(hfSigAcc)).then(r => r.json()).then(hfPlan => {
         document.getElementById('hf-screener-subtitle').textContent =
           `最新小时级信号截面: ${hfPlan.signal_bar_time} · 高频涡轮状态机 ${hfPlan.market_regime} · 激活宏观轴 ${(hfPlan.active_axes || []).join(', ') || 'CASH_STANDBY'} (0% 港股印花税 · T+0 随时进出)`;
         document.getElementById('tbody-hf-signals').innerHTML = (hfPlan.rankings || []).map((r, idx) => {
@@ -2024,7 +2045,8 @@
         }).join('');
       }).catch(() => {});
 
-      const res = await fetch('/api/signals?account_id=live_paper');
+      const engASigAcc = ['longport_paper', 'walkforward_90d', 'live_paper'].includes(currentAccount) ? currentAccount : 'live_paper';
+      const res = await fetch('/api/signals?account_id=' + encodeURIComponent(engASigAcc));
       const plan = await res.json();
       const snap = plan.factor_snapshot;
       document.getElementById('screener-subtitle').textContent =
@@ -2037,11 +2059,11 @@
           ? `<span class="chip chip-gold">核心入选 ${(tw * 100).toFixed(1)}%</span>`
           : (r.trend_qualified ? `<span class="chip chip-neutral">趋势备选</span>` : `<span class="ink2">趋势未达标</span>`);
         return `
-          <tr class="clickable ${tw && r.category !== 'BOND' ? 'row-highlight' : ''}" onclick="jumpToKline('${r.symbol}')">
+          <tr class="clickable ${tw && r.category !== 'BOND' ? 'row-highlight' : ''}" onclick="jumpToKline('${escJsStr(r.symbol)}')">
             <td class="mono ink2">${String(idx + 1).padStart(2, '0')}</td>
             <td>${statusChip}</td>
-            <td><div class="sym-cell"><strong class="mono">${r.symbol}</strong><span class="ink2">${r.name}</span></div></td>
-            <td><span class="chip chip-neutral">${r.market} · ${r.category}</span></td>
+            <td><div class="sym-cell"><strong class="mono">${escHtml(r.symbol)}</strong><span class="ink2">${escHtml(r.name)}</span></div></td>
+            <td><span class="chip chip-neutral">${escHtml(r.market)} · ${escHtml(r.category)}</span></td>
             <td class="num"><strong>${r.composite_score.toFixed(3)}</strong></td>
             <td class="num">${r.close.toFixed(3)}</td>
             <td class="num ink2">${r.ma20.toFixed(2)} / ${r.ma50.toFixed(2)}</td>

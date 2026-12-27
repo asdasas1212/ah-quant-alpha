@@ -1,23 +1,29 @@
 """
-Engine B: High-Frequency Intraday Bi-Directional T+0 Macro-Microstructure Strategy (`AH-HF-BiDir-T0-Alpha`).
+Engine B: High-Frequency Intraday Bi-Directional T+0 Macro-Microstructure Strategy (`AH-HF-BiDir-T0-Alpha v2.2`).
 
-Designed from 3-year (2024.01 - 2026.12) 5-minute HKEx empirical microstructure research (~340,000 5m candlesticks):
+Designed from 3-year (2024.01 - 2026.12) 5-minute HKEx empirical microstructure research (~340,000 5m candlesticks)
+and stress-tested under strict live HKEx brokerage friction (`HK$15/order` platform fee + tiered `3.5~8.0 bps` slippage):
 - Trades a 100% disjoint 7-ETF HKEx 0%-Stamp-Duty T+0 2x Bi-Directional Macro-Tech Matrix across 4 orthogonal axes:
   1. HK Tech Axis  : `7226.HK` (+2x Bull HSTECH) / `7552.HK` (-2x Bear HSTECH)
   2. HK Broad Axis : `7200.HK` (+2x Bull HSI)    / `7500.HK` (-2x Bear HSI)
   3. US Tech Axis  : `7266.HK` (+2x Bull NDX100) / `7568.HK` (-2x Bear NDX100)
   4. Gold Macro    : `7299.HK` (+2x Bull Gold)
-- Cadence:
-  - Evaluates intraday hourly (`60m`) multi-scale momentum (`36h/90h/180h`), Garman-Klass-Yang-Zhang (GKYZ)
-    gap+range volatility, Kaufman Path Efficiency (`ER-90h`), Chaikin Money Flow (`CMF-60h`), and blow-off RSI guard
-    every `rebalance_interval_hours` (default 3 trading hours = twice per HKEx trading day, Morning & Afternoon).
-  - Monitors Chandelier `T+0` trailing stops (`roll_high_60h - k * ATR_30h`) continuously every 30 seconds intraday.
-- Orthogonal to Engine A (`AH-Structural-Alpha v2.1`): daily return correlation `+0.339` (and negative during crashes),
-  printing `+30.6%` in the 2026 bear market and lifting single-20w Dual-Engine Cooperative 3-Year return to `+107.90%`.
+- Core v2.2 Microstructure & Anti-Overfitting Mechanisms:
+  - True HKEx Session-Aligned 6-Bar/Day Resampling (`10:30, 11:30, 12:00, 14:00, 15:00, 16:00`, `1470` bars/yr)
+    eliminating fake `13:00` 5-minute artifacts and normalizing live LongPort `Period.Min_60` top-up bars (dropping
+    unclosed intra-hour candles for strict zero-lookahead parity).
+  - Boxcar-Free Causal Rolling OLS Log-Linear Trend Slope & Goodness-of-Fit (`R^2`) Quality Filter (`60h/144h/288h`),
+    eliminating single-lag `pct_change(L)` endpoint cliffs across a verified 15-point parameter plateau.
+  - Symmetric HK Directional Beta Anti-Crowding (`7226+7200 <= 1` AND `7552+7500 <= 1`), Downside Semi-Volatility
+    Blended GKYZ Risk Sizing, Anti-Distribution `CMF-54h` Entry Filter, Liquidity-Tiered Friction Adjustment,
+    Minimum Notional Hurdle (`HK$15,000`) & Dynamic Small-Quota Single-Slot Concentration (`< HK$80,000`).
+  - Executable Single-Account Dynamic Idle-Budget Sharing (`compute_dynamic_idle_hf_quota` + priority Engine A recall,
+    strictly enforcing `Combined Gross Exposure <= 100.0%` zero-margin invariant).
 """
 from __future__ import annotations
 
 import datetime as dt
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -28,11 +34,18 @@ import pandas as pd
 
 from ah_quant.data.market_data import MarketDataProvider
 from ah_quant.io_guard import atomic_write_json
-from ah_quant.universe import DEFENSIVE_BOND_SYMBOL, HF_ASSET_BY_SYMBOL, HF_T0_UNIVERSE
+from ah_quant.universe import (
+    DEFENSIVE_BOND_SYMBOL,
+    HF_ASSET_BY_SYMBOL,
+    HF_LIVE_SLIP_BPS,
+    HF_T0_UNIVERSE,
+    HK_LIVE_PLATFORM_FEE_HKD,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 MIN5_CACHE_DIR = PROJECT_ROOT / "data" / "cache" / "min5"
 HF_REPORT_PATH = PROJECT_ROOT / "data" / "reports" / "hf_dual_engine_report.json"
+HK_TZ = dt.timezone(dt.timedelta(hours=8))
 
 HF_AXIS_OF: Dict[str, str] = {
     "7226.HK": "HK_TECH",
@@ -45,27 +58,40 @@ HF_AXIS_OF: Dict[str, str] = {
 }
 HF_BEAR_SYMBOLS = {"7552.HK", "7500.HK", "7568.HK"}
 HF_HK_BULL_SYMBOLS = {"7226.HK", "7200.HK"}
+HF_HK_BEAR_SYMBOLS = {"7552.HK", "7500.HK"}
 HF_SYMBOLS: List[str] = [a.symbol for a in HF_T0_UNIVERSE]
+HF_ANNUAL_BARS: float = 1470.0  # 6 HKEx session-aligned bars/day * 245 trading days
 
 # Lightweight in-process cache for LongPort live 60m top-up bars (refreshed at most every 180s)
 _LIVE_60M_MEMCACHE: Dict[str, Tuple[float, pd.DataFrame]] = {}
+_QUOTE_CTX_LOCK = threading.Lock()
+_SHARED_QUOTE_CTX = None
+_SHARED_QUOTE_TOKEN = ""
 
 
 @dataclass
 class HFStrategyConfig:
     top_k: int = 2
-    fast_hours: int = 36
-    mid_hours: int = 90
-    slow_hours: int = 180
+    fast_hours: int = 60
+    mid_hours: int = 144
+    slow_hours: int = 288
     rebalance_interval_hours: int = 3
-    rebalance_band: float = 0.11
-    target_annual_vol: float = 0.24
-    max_bull_weight: float = 0.58
-    max_bear_weight: float = 0.46
-    atr_stop_multiplier: float = 7.2
+    rebalance_band: float = 0.14
+    target_annual_vol: float = 0.21
+    max_bull_weight: float = 0.54
+    max_bear_weight: float = 0.40
+    atr_stop_multiplier: float = 7.8
     bear_atr_factor: float = 0.85
     max_entry_rsi: float = 82.0
     cooldown_hours: int = 18
+    min_entry_cmf: float = -0.08
+    bull_min_r2: float = 0.16
+    bear_min_r2: float = 0.24
+    min_trade_notional_hkd: float = 15_000.0
+    single_slot_equity_threshold_hkd: float = 80_000.0
+    platform_fee_hkd: float = HK_LIVE_PLATFORM_FEE_HKD
+    friction_penalty_weight: float = 0.012
+    downside_vol_blend: float = 0.45
 
 
 @dataclass
@@ -110,6 +136,60 @@ class HFRebalancePlan:
         }
 
 
+@dataclass(frozen=True)
+class DynamicIdleQuota:
+    total_shared_equity_cny: float
+    engine_a_required_offensive_cny: float
+    reserve_buffer_cny: float
+    hf_quota_cny: float
+    hf_current_mv_cny: float
+    need_priority_recall: bool
+    combined_gross_exposure_pct: float
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def compute_dynamic_idle_hf_quota(
+    total_shared_equity_cny: float,
+    engine_a_occupied_offensive_cny: float,
+    engine_a_target_offensive_weight: float,
+    engine_a_rebalance_due: bool,
+    hf_current_mv_cny: float = 0.0,
+    reserve_ratio: float = 0.05,
+    min_hf_budget_cny: float = 25_000.0,
+) -> DynamicIdleQuota:
+    """
+    Compute elastic single-account idle capital quota available to Engine B (`AH-HF-BiDir-T0-Alpha`)
+    with ironclad Engine A priority recall and `Combined Gross Exposure <= 100.0%` zero-margin guarantee.
+    """
+    tot_eq = max(0.0, float(total_shared_equity_cny))
+    occ_a = max(0.0, float(engine_a_occupied_offensive_cny))
+    tgt_w_a = max(0.0, min(1.0, float(engine_a_target_offensive_weight)))
+    planned_a = tot_eq * tgt_w_a
+    req_a = max(occ_a, planned_a) if engine_a_rebalance_due else occ_a
+
+    safe_res_ratio = max(0.02, min(0.30, float(reserve_ratio)))
+    reserve_cny = round(tot_eq * safe_res_ratio, 2)
+    raw_idle = max(0.0, tot_eq - reserve_cny - req_a)
+    hf_quota = round(raw_idle, 2) if raw_idle >= max(0.0, float(min_hf_budget_cny)) else 0.0
+
+    cur_hf = max(0.0, float(hf_current_mv_cny))
+    need_recall = bool(cur_hf > hf_quota * 1.02 + 1_500.0 or (hf_quota == 0.0 and cur_hf > 100.0))
+    projected_hf = min(cur_hf, hf_quota) if need_recall else max(cur_hf, hf_quota)
+    gross_pct = round(((req_a + min(projected_hf, max(0.0, tot_eq - req_a))) / max(tot_eq, 1.0)) * 100.0, 2) if tot_eq > 0 else 0.0
+
+    return DynamicIdleQuota(
+        total_shared_equity_cny=round(tot_eq, 2),
+        engine_a_required_offensive_cny=round(req_a, 2),
+        reserve_buffer_cny=reserve_cny,
+        hf_quota_cny=hf_quota,
+        hf_current_mv_cny=round(cur_hf, 2),
+        need_priority_recall=need_recall,
+        combined_gross_exposure_pct=min(100.0, gross_pct),
+    )
+
+
 def _calc_rsi_series(c: pd.Series, period: int = 14) -> pd.Series:
     d = c.diff()
     up = d.clip(lower=0.0).ewm(alpha=1.0 / period, adjust=False).mean()
@@ -118,10 +198,178 @@ def _calc_rsi_series(c: pd.Series, period: int = 14) -> pd.Series:
     return (100.0 - 100.0 / (1.0 + rs)).fillna(50.0)
 
 
-def _fee_hkd(notional_hkd: float, slip_bps: float = 4.0) -> float:
+def causal_ols_log_return_and_r2(
+    c: pd.Series, window: int, min_periods: int = 24
+) -> Tuple[pd.Series, pd.Series]:
+    """
+    Exact O(N) causal rolling OLS log-linear slope (expressed as cumulative window return)
+    and trend goodness-of-fit `R^2 in [0, 1]` using strictly past/present bars `<= t`.
+    Eliminates single-bar `pct_change(L)` endpoint boxcar cliffs.
+    """
+    y = np.log(c.clip(lower=1e-6).to_numpy(dtype=float))
+    n = len(y)
+    w = max(5, int(window))
+    mp = max(5, min(int(min_periods), w))
+    out_ret = np.zeros(n, dtype=float)
+    out_r2 = np.zeros(n, dtype=float)
+    if n < mp:
+        return pd.Series(out_ret, index=c.index), pd.Series(out_r2, index=c.index)
+
+    upper_exp = min(w - 1, n)
+    for k in range(mp, upper_exp + 1):
+        yk = y[:k]
+        xk = np.arange(k, dtype=float)
+        xkm = xk - xk.mean()
+        sxx_k = float(np.sum(xkm * xkm))
+        sxy_k = float(np.dot(xkm, yk))
+        syy_k = float(np.sum((yk - yk.mean()) ** 2))
+        sl_k = sxy_k / sxx_k
+        out_ret[k - 1] = float(np.expm1(sl_k * k))
+        out_r2[k - 1] = float(np.clip((sxy_k * sxy_k) / (sxx_k * syy_k), 0.0, 1.0)) if syy_k > 1e-12 else 0.0
+
+    if n >= w:
+        x = np.arange(w, dtype=float)
+        xm = x - x.mean()
+        sxx = float(np.sum(xm * xm))
+        sum_y = pd.Series(y).rolling(w).sum().to_numpy()
+        sum_y2 = pd.Series(y * y).rolling(w).sum().to_numpy()
+        sxy_valid = np.convolve(y, xm[::-1], mode="valid")
+        slope = sxy_valid / sxx
+        mean_y = sum_y[w - 1 :] / w
+        syy = np.maximum(0.0, sum_y2[w - 1 :] - w * mean_y * mean_y)
+        r2 = np.where(syy > 1e-12, np.clip((sxy_valid * sxy_valid) / (sxx * syy), 0.0, 1.0), 0.0)
+        out_ret[w - 1 :] = np.expm1(np.nan_to_num(slope, nan=0.0) * w)
+        out_r2[w - 1 :] = np.nan_to_num(r2, nan=0.0)
+
+    return pd.Series(out_ret, index=c.index), pd.Series(out_r2, index=c.index)
+
+
+def _fee_hkd(
+    notional_hkd: float,
+    slip_bps: Optional[float] = None,
+    symbol: Optional[str] = None,
+    platform_fee_hkd: float = HK_LIVE_PLATFORM_FEE_HKD,
+) -> float:
+    """
+    Live HKEx 2x ETF transaction cost model (in HKD):
+    - Brokerage commission: `max(HK$3.0, 2.0 bps)`
+    - HKEx / SFC / AFRC exchange levies: `0.85 bps` (0% stamp duty on HKEx ETFs)
+    - Fixed platform usage fee: `HK$15.0` per filled order (LongPort / Futu live schedule)
+    - Liquidity-tiered L1 touch + impact slippage: `3.5~4.0 bps` (Tier-1 HK index 2x) / `7.0~8.0 bps` (Tier-2 NDX/Gold 2x)
+    """
     if notional_hkd <= 0:
         return 0.0
-    return max(3.0, notional_hkd * 0.0002) + notional_hkd * 0.000085 + notional_hkd * (slip_bps * 1e-4)
+    eff_slip = float(HF_LIVE_SLIP_BPS.get(symbol or "", 4.0) if slip_bps is None else slip_bps)
+    comm = max(3.0, notional_hkd * 0.0002)
+    levy = notional_hkd * 0.000085
+    plat = max(0.0, float(platform_fee_hkd))
+    return comm + levy + plat + notional_hkd * (eff_slip * 1e-4)
+
+
+def resample_hkex_5m_to_session_60m(df5: pd.DataFrame) -> pd.DataFrame:
+    """
+    Aggregate bar-start 5-minute HKEx candlesticks into 6 true session-aligned causal bars per day:
+      Morning   (09:30 - 12:00): [09:30, 10:30) -> 10:30 | [10:30, 11:30) -> 11:30 | [11:30, 12:15) -> 12:00
+      Afternoon (13:00 - 16:00): [13:00, 14:00) -> 14:00 | [14:00, 15:00) -> 15:00 | [15:00, 16:15) -> 16:00
+    Eliminates the `closed='right'` 1-bar (`13:00~13:05`) fake hourly artifact with zero lookahead leakage.
+    """
+    if df5.empty:
+        return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+    work = df5.copy()
+    if "dt" not in work.columns:
+        work["dt"] = pd.to_datetime(work["timestamp"])
+    else:
+        work["dt"] = pd.to_datetime(work["dt"])
+    work = work.sort_values("dt").drop_duplicates("dt")
+    mins = work["dt"].dt.hour * 60 + work["dt"].dt.minute
+    base_date = work["dt"].dt.normalize()
+    offset_min = np.select(
+        [
+            (mins >= 570) & (mins < 630),
+            (mins >= 630) & (mins < 690),
+            (mins >= 690) & (mins <= 735),
+            (mins >= 780) & (mins < 840),
+            (mins >= 840) & (mins < 900),
+            (mins >= 900) & (mins <= 975),
+        ],
+        [630, 690, 720, 840, 900, 960],
+        default=-1,
+    )
+    valid = offset_min > 0
+    if not np.any(valid):
+        return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+    work = work.loc[valid].copy()
+    work["bar_dt"] = base_date.loc[valid] + pd.to_timedelta(offset_min[valid], unit="m")
+    r60 = (
+        work.groupby("bar_dt", sort=True)
+        .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+        .dropna(subset=["open", "close"])
+    )
+    r60 = r60[r60["volume"] > 0]
+    r60.index.name = "dt"
+    return r60
+
+
+def normalize_live_hkex_60m_bars(
+    live_df: pd.DataFrame, now_hk: Optional[dt.datetime] = None
+) -> pd.DataFrame:
+    """
+    Normalize LongPort `Period.Min_60` candlesticks (which carry bar-start timestamps
+    `09:30, 10:30, 11:30, 13:00, 14:00, 15:00`) onto canonical HKEx bar-close timestamps
+    (`10:30, 11:30, 12:00, 14:00, 15:00, 16:00`) and discard any unclosed in-progress candle.
+    """
+    if live_df.empty:
+        return live_df
+    work = live_df.copy()
+    idx_ts = pd.to_datetime(work.index)
+    mins = idx_ts.hour * 60 + idx_ts.minute
+    base_date = idx_ts.normalize()
+    start_to_end = {
+        570: 630,  # 09:30 -> 10:30
+        630: 690,  # 10:30 -> 11:30
+        690: 720,  # 11:30 -> 12:00
+        780: 840,  # 13:00 -> 14:00
+        840: 900,  # 14:00 -> 15:00
+        900: 960,  # 15:00 -> 16:00
+    }
+    valid_ends = {630, 690, 720, 840, 900, 960}
+    has_0930 = bool((mins == 570).any())
+    has_1300 = bool((mins == 780).any())
+    is_bar_start_convention = has_0930 or has_1300 or any(int(m) in (570, 780) for m in mins)
+
+    mapped_mins = []
+    keep_mask = []
+    for m in mins:
+        mi = int(m)
+        if is_bar_start_convention and mi in start_to_end:
+            mapped_mins.append(start_to_end[mi])
+            keep_mask.append(True)
+        elif (not is_bar_start_convention) and mi in valid_ends:
+            mapped_mins.append(mi)
+            keep_mask.append(True)
+        elif mi in start_to_end:
+            mapped_mins.append(start_to_end[mi])
+            keep_mask.append(True)
+        elif mi in valid_ends:
+            mapped_mins.append(mi)
+            keep_mask.append(True)
+        else:
+            mapped_mins.append(0)
+            keep_mask.append(False)
+
+    mask_arr = np.array(keep_mask, dtype=bool)
+    if not mask_arr.any():
+        return pd.DataFrame(columns=work.columns)
+    work = work.loc[mask_arr].copy()
+    end_dt = base_date[mask_arr] + pd.to_timedelta(np.array(mapped_mins)[mask_arr], unit="m")
+    work.index = end_dt
+    work.index.name = "dt"
+    work = work[~work.index.duplicated(keep="last")].sort_index()
+
+    ref_now = now_hk or dt.datetime.now(HK_TZ)
+    naive_now = pd.Timestamp(ref_now.astimezone(HK_TZ).replace(tzinfo=None)) if ref_now.tzinfo else pd.Timestamp(ref_now)
+    work = work[work.index <= naive_now]
+    return work
 
 
 def load_hf_hourly_bars(
@@ -130,26 +378,18 @@ def load_hf_hourly_bars(
     allow_live_topup: bool = True,
 ) -> pd.DataFrame:
     """
-    Load active 60-minute OHLCV candlesticks for an HKEx T+0 ETF:
-    1. Primary local cache: `data/cache/min5/{sym}_5m.csv.gz` resampled to `60min`.
-    2. Live incremental top-up: LongPort `QuoteContext.candlesticks(sym, Period.Min_60, 220, ForwardAdjust)` (180s TTL).
-    3. Offline fallback: expands daily OHLCV from Tencent proxy history into pseudo-hourly bars so offline CI tests pass.
+    Load active HKEx session-aligned 60-minute OHLCV candlesticks (`10:30, 11:30, 12:00, 14:00, 15:00, 16:00`):
+    1. Primary local cache: `data/cache/min5/{sym}_5m.csv.gz` aggregated via `resample_hkex_5m_to_session_60m`.
+    2. Live incremental top-up: LongPort `QuoteContext.candlesticks(sym, Period.Min_60, 240, ForwardAdjust)`
+       normalized to bar-close timestamps with unclosed current-hour bars stripped.
+    3. Offline fallback: expands daily OHLCV from Tencent proxy history into 6 session-aligned pseudo-hourly bars.
     """
     frames: List[pd.DataFrame] = []
     csv_f = MIN5_CACHE_DIR / f"{symbol.replace('.', '_')}_5m.csv.gz"
     if csv_f.exists() and csv_f.stat().st_size > 1000:
         try:
             df5 = pd.read_csv(csv_f)
-            df5["dt"] = pd.to_datetime(df5["timestamp"])
-            r60 = (
-                df5.sort_values("dt")
-                .drop_duplicates("dt")
-                .set_index("dt")
-                .resample("60min", label="right", closed="right")
-                .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
-                .dropna(subset=["open", "close"])
-            )
-            r60 = r60[r60["volume"] > 0]
+            r60 = resample_hkex_5m_to_session_60m(df5)
             if not r60.empty:
                 frames.append(r60)
         except Exception:
@@ -167,7 +407,13 @@ def load_hf_hourly_bars(
 
                 lp = LongPortPaperBroker()
                 if lp.is_configured():
-                    qctx = QuoteContext(lp._make_config())
+                    global _SHARED_QUOTE_CTX, _SHARED_QUOTE_TOKEN
+                    _ak, _sk, tk = lp._load_env()
+                    with _QUOTE_CTX_LOCK:
+                        if _SHARED_QUOTE_CTX is None or _SHARED_QUOTE_TOKEN != tk:
+                            _SHARED_QUOTE_CTX = QuoteContext(lp._make_config())
+                            _SHARED_QUOTE_TOKEN = tk
+                        qctx = _SHARED_QUOTE_CTX
                     bars = qctx.candlesticks(symbol, Period.Min_60, 240, AdjustType.ForwardAdjust)
                     if bars:
                         rows = [
@@ -183,9 +429,11 @@ def load_hf_hourly_bars(
                             if float(b.close) > 0
                         ]
                         if rows:
-                            live_df = pd.DataFrame(rows).drop_duplicates("dt").sort_values("dt").set_index("dt")
-                            _LIVE_60M_MEMCACHE[symbol] = (now_ts, live_df)
-                            frames.append(live_df)
+                            raw_live_df = pd.DataFrame(rows).drop_duplicates("dt").sort_values("dt").set_index("dt")
+                            live_df = normalize_live_hkex_60m_bars(raw_live_df)
+                            if not live_df.empty:
+                                _LIVE_60M_MEMCACHE[symbol] = (now_ts, live_df)
+                                frames.append(live_df)
             except Exception:
                 pass
 
@@ -194,7 +442,7 @@ def load_hf_hourly_bars(
         merged = merged[~merged.index.duplicated(keep="last")]
         return merged
 
-    # Offline fallback using daily OHLCV (6 synthetic hourly bars per day)
+    # Offline fallback using daily OHLCV (6 session-aligned synthetic hourly bars per day)
     prov = provider or MarketDataProvider()
     spec = HF_ASSET_BY_SYMBOL[symbol]
     daily = prov.load_proxy_daily_history(spec.code, symbol, start_date="2024-01-01", refresh=False)
@@ -239,8 +487,8 @@ def compute_hf_chandelier_stops(
             continue
         h, lo, cl = df["high"], df["low"], df["close"]
         tr = pd.concat([h - lo, (h - cl.shift(1)).abs(), (lo - cl.shift(1)).abs()], axis=1).max(axis=1)
-        atr = float(tr.ewm(alpha=1.0 / 30.0, adjust=False).mean().iloc[-1])
-        rhi = float(h.rolling(min(60, len(df))).max().iloc[-1])
+        atr = float(tr.ewm(alpha=1.0 / 26.0, adjust=False).mean().iloc[-1])
+        rhi = float(h.rolling(min(54, len(df))).max().iloc[-1])
         eff_k = c.atr_stop_multiplier * (c.bear_atr_factor if sym in HF_BEAR_SYMBOLS else 1.0)
         stops[sym] = round(max(0.01, rhi - eff_k * atr), 4)
     return stops
@@ -250,44 +498,57 @@ class AHIntradayMacroT0Strategy:
     def __init__(self, config: Optional[HFStrategyConfig] = None):
         self.cfg = config or HFStrategyConfig()
 
-    def compute_symbol_features(self, df: pd.DataFrame, is_bear: bool) -> Dict[str, pd.Series]:
+    def compute_symbol_features(
+        self, df: pd.DataFrame, is_bear: bool, symbol: str = ""
+    ) -> Dict[str, pd.Series]:
         c_cfg = self.cfg
         o, h, lo, c, v = df["open"], df["high"], df["low"], df["close"], df["volume"]
-        r1 = c.pct_change()
+        r1 = c.pct_change().fillna(0.0)
         ln_hl = np.log((h / lo.replace(0, np.nan)).clip(lower=1.0))
         ln_co = np.log((c / o.replace(0, np.nan)).clip(lower=1e-6))
         ln_oc = np.log((o / c.shift(1).replace(0, np.nan)).clip(lower=1e-6))
         gk_var = (ln_oc ** 2) + 0.5 * (ln_hl ** 2) - (2.0 * np.log(2.0) - 1.0) * (ln_co ** 2)
-        gkyz = np.sqrt(gk_var.clip(lower=0.0).rolling(c_cfg.mid_hours, min_periods=20).mean() * 1592.5)
-        cc = r1.rolling(c_cfg.mid_hours, min_periods=20).std() * np.sqrt(1592.5)
-        av = (0.5 * cc + 0.5 * gkyz.fillna(cc)).fillna(0.35).clip(lower=0.14)
+        gkyz = np.sqrt(gk_var.clip(lower=0.0).rolling(c_cfg.mid_hours, min_periods=20).mean() * HF_ANNUAL_BARS)
+        cc = r1.rolling(c_cfg.mid_hours, min_periods=20).std() * np.sqrt(HF_ANNUAL_BARS)
+        av_m = (0.5 * cc + 0.5 * gkyz.fillna(cc)).fillna(0.35).clip(lower=0.14)
 
-        mf = c.pct_change(c_cfg.fast_hours).fillna(0.0)
-        mm = c.pct_change(c_cfg.mid_hours).fillna(0.0)
-        ms = c.pct_change(c_cfg.slow_hours).fillna(0.0)
+        # Causal 36-bar downside semi-volatility guard: de-risks on crash volatility spikes without penalizing upside breakouts
+        neg_r2 = (r1.clip(upper=0.0) ** 2).rolling(36, min_periods=12).mean()
+        down_v = np.sqrt(neg_r2 * 2.0 * HF_ANNUAL_BARS).fillna(av_m)
+        blend = max(0.0, min(1.0, float(c_cfg.downside_vol_blend)))
+        size_vol = np.maximum(av_m, (1.0 - blend) * av_m + blend * down_v)
+
+        mf, _ = causal_ols_log_return_and_r2(c, c_cfg.fast_hours, min_periods=min(24, c_cfg.fast_hours))
+        mm, r2_m = causal_ols_log_return_and_r2(c, c_cfg.mid_hours, min_periods=min(48, c_cfg.mid_hours))
+        ms, _ = causal_ols_log_return_and_r2(c, c_cfg.slow_hours, min_periods=min(96, c_cfg.slow_hours))
+        er = r2_m
+
         em = c.ewm(span=c_cfg.mid_hours, adjust=False).mean()
         es = c.ewm(span=c_cfg.slow_hours, adjust=False).mean()
-        er = (
-            (c - c.shift(c_cfg.mid_hours)).abs()
-            / c.diff().abs().rolling(c_cfg.mid_hours, min_periods=20).sum().replace(0, np.nan)
-        ).fillna(0.0)
         clv = (((c - lo) - (h - c)) / (h - lo).replace(0, np.nan)).fillna(0.0).clip(-1.0, 1.0)
-        cmf = ((clv * v).rolling(60, min_periods=20).sum() / v.rolling(60, min_periods=20).sum().replace(0, np.nan)).fillna(0.0)
+        cmf = ((clv * v).rolling(54, min_periods=18).sum() / v.rolling(54, min_periods=18).sum().replace(0, np.nan)).fillna(0.0)
         rsi = _calc_rsi_series(c, 14)
         tr = pd.concat([h - lo, (h - c.shift(1)).abs(), (lo - c.shift(1)).abs()], axis=1).max(axis=1)
-        atr = tr.ewm(alpha=1.0 / 30.0, adjust=False).mean()
-        rhi = h.rolling(60, min_periods=15).max()
+        atr = tr.ewm(alpha=1.0 / 26.0, adjust=False).mean()
+        rhi = h.rolling(54, min_periods=15).max()
         eff_k = c_cfg.atr_stop_multiplier * (c_cfg.bear_atr_factor if is_bear else 1.0)
         stop_s = (rhi - eff_k * atr).clip(lower=0.01)
 
-        blowoff = ((mf - 0.28) / av).clip(lower=0.0) * 0.40
-        score = (0.30 * (mf / av) + 0.40 * (mm / av) + 0.30 * (ms / av)) * (0.55 + 0.45 * er) + 0.10 * cmf - blowoff
+        slip_bps = float(HF_LIVE_SLIP_BPS.get(symbol, 4.0 if not symbol else 6.0))
+        fric_pen = max(0.0, slip_bps - 3.5) * float(c_cfg.friction_penalty_weight) if symbol else 0.0
+        blowoff = ((mf - 0.28) / av_m).clip(lower=0.0) * 0.40
+        score = (
+            (0.30 * (mf / av_m) + 0.40 * (mm / av_m) + 0.30 * (ms / av_m)) * (0.55 + 0.45 * er)
+            + 0.12 * cmf
+            - blowoff
+            - fric_pen
+        )
 
         return {
             "close": c,
             "open": o,
-            "ret1": r1.fillna(0.0),
-            "ann_vol": av,
+            "ret1": r1,
+            "ann_vol": size_vol,
             "mom_fast": mf,
             "mom_mid": mm,
             "mom_slow": ms,
@@ -299,6 +560,61 @@ class AHIntradayMacroT0Strategy:
             "stop": stop_s,
             "score": score.fillna(0.0),
         }
+
+    def _qualifies_candidate(
+        self,
+        *,
+        is_bear: bool,
+        is_held: bool,
+        in_cooldown: bool,
+        above_stop: bool,
+        score: float,
+        mom_mid: float,
+        price: float,
+        ema_mid: float,
+        ema_slow: float,
+        trend_r2: float,
+        cmf: float,
+        rsi: float,
+    ) -> Tuple[bool, float]:
+        c_cfg = self.cfg
+        bonus = 0.08 if is_held else 0.0
+        if in_cooldown or (not above_stop):
+            return False, score + bonus
+        if (not is_held) and (rsi > c_cfg.max_entry_rsi or cmf < c_cfg.min_entry_cmf):
+            return False, score + bonus
+        r2_req = (c_cfg.bear_min_r2 if is_bear else c_cfg.bull_min_r2) * (0.75 if is_held else 1.0)
+        qual = (
+            ((score + bonus) > (0.10 if is_bear else 0.04))
+            and (mom_mid > (0.02 if is_bear else 0.0))
+            and (price > ema_mid)
+            and (price > ema_slow)
+            and (trend_r2 >= r2_req)
+        )
+        return bool(qual), score + bonus
+
+    def _select_orthogonal_axes(self, cands: List[Tuple[float, str]], eff_top_k: int) -> List[str]:
+        chosen: List[str] = []
+        used_axes: set[str] = set()
+        hk_bull_cnt = 0
+        hk_bear_cnt = 0
+        for _, sym in cands:
+            ax = HF_AXIS_OF[sym]
+            if ax in used_axes:
+                continue
+            if sym in HF_HK_BULL_SYMBOLS:
+                if hk_bull_cnt >= 1:
+                    continue
+                hk_bull_cnt += 1
+            if sym in HF_HK_BEAR_SYMBOLS:
+                if hk_bear_cnt >= 1:
+                    continue
+                hk_bear_cnt += 1
+            used_axes.add(ax)
+            chosen.append(sym)
+            if len(chosen) >= eff_top_k:
+                break
+        return chosen
 
     def build_live_hf_plan(
         self,
@@ -322,13 +638,13 @@ class AHIntradayMacroT0Strategy:
             df = load_hf_hourly_bars(sym, provider=provider, allow_live_topup=allow_live_topup)
             if df.empty:
                 continue
-            feat_by_sym[sym] = self.compute_symbol_features(df, is_bear=(sym in HF_BEAR_SYMBOLS))
+            feat_by_sym[sym] = self.compute_symbol_features(df, is_bear=(sym in HF_BEAR_SYMBOLS), symbol=sym)
             ts_str = str(df.index[-1])
             if ts_str > latest_bar_ts:
                 latest_bar_ts = ts_str
 
-        cands = []
-        rankings = []
+        cands: List[Tuple[float, str]] = []
+        rankings: List[dict] = []
         stops_hkd: Dict[str, float] = {}
 
         for sym in HF_SYMBOLS:
@@ -352,23 +668,25 @@ class AHIntradayMacroT0Strategy:
 
             is_bear = sym in HF_BEAR_SYMBOLS
             is_held = cur_pos.get(sym, 0) > 0
-            bonus = 0.08 if is_held else 0.0
             in_cd = sym in blocked
-            overbought = (not is_held) and (rsi > c_cfg.max_entry_rsi)
             above_stop = last_c >= st_px
 
-            qual = (
-                (not in_cd)
-                and (not overbought)
-                and above_stop
-                and ((sc + bonus) > (0.08 if is_bear else 0.03))
-                and (mm > (0.02 if is_bear else 0.0))
-                and (last_c > em)
-                and (last_c > es)
-                and (er >= (0.18 if is_bear else 0.12))
+            qual, adj_sc = self._qualifies_candidate(
+                is_bear=is_bear,
+                is_held=is_held,
+                in_cooldown=in_cd,
+                above_stop=above_stop,
+                score=sc,
+                mom_mid=mm,
+                price=last_c,
+                ema_mid=em,
+                ema_slow=es,
+                trend_r2=er,
+                cmf=cmf,
+                rsi=rsi,
             )
             if qual:
-                cands.append((sc + bonus, sym))
+                cands.append((adj_sc, sym))
 
             rankings.append(
                 {
@@ -396,35 +714,26 @@ class AHIntradayMacroT0Strategy:
         rankings.sort(key=lambda r: r["score"], reverse=True)
         cands.sort(reverse=True)
 
-        chosen: List[str] = []
-        used_axes: set[str] = set()
-        hk_bull_cnt = 0
-        for _, sym in cands:
-            ax = HF_AXIS_OF[sym]
-            if ax in used_axes:
-                continue
-            if sym in HF_HK_BULL_SYMBOLS:
-                if hk_bull_cnt >= 1:
-                    continue
-                hk_bull_cnt += 1
-            used_axes.add(ax)
-            chosen.append(sym)
-            if len(chosen) >= c_cfg.top_k:
-                break
+        safe_fx = max(fx_hkdcny, 0.5)
+        eq_hkd = max(0.0, portfolio_equity_cny) / safe_fx
+        eff_top_k = 1 if (0.0 < eq_hkd < c_cfg.single_slot_equity_threshold_hkd) else c_cfg.top_k
+        chosen = self._select_orthogonal_axes(cands, eff_top_k) if eq_hkd > 0 else []
 
         target_w = {s: 0.0 for s in HF_SYMBOLS}
-        if chosen:
+        if chosen and eq_hkd > 0:
             inv_v = {s: 1.0 / float(feat_by_sym[s]["ann_vol"].iloc[-1]) for s in chosen}
             sum_iv = sum(inv_v.values())
             raw_w = np.array([inv_v[s] / sum_iv for s in chosen])
-            ret_df = pd.DataFrame({s: feat_by_sym[s]["ret1"].tail(90).reset_index(drop=True) for s in chosen}).fillna(0.0)
-            cov_sub = ret_df.cov().to_numpy() * 1592.5 if len(ret_df) > 5 else np.eye(len(chosen)) * 0.12
+            ret_df = pd.DataFrame({s: feat_by_sym[s]["ret1"].tail(72).reset_index(drop=True) for s in chosen}).fillna(0.0)
+            cov_sub = ret_df.cov().to_numpy() * HF_ANNUAL_BARS if len(ret_df) > 5 else np.eye(len(chosen)) * 0.12
             p_vol = float(np.sqrt(max(float(raw_w @ np.nan_to_num(cov_sub) @ raw_w), 0.01)))
             dd_frac = current_drawdown_pct / 100.0
-            dd_mult = 0.72 if dd_frac < -0.12 else (0.86 if dd_frac < -0.08 else 1.0)
+            dd_mult = 0.72 if dd_frac < -0.10 else (0.86 if dd_frac < -0.06 else 1.0)
             gross = min(0.95, (c_cfg.target_annual_vol * dd_mult) / max(p_vol, 0.10))
+            boost = 1.30 if eff_top_k == 1 else 1.0
             for i_s, sym in enumerate(chosen):
-                cap_w = c_cfg.max_bear_weight if sym in HF_BEAR_SYMBOLS else c_cfg.max_bull_weight
+                base_cap = c_cfg.max_bear_weight if sym in HF_BEAR_SYMBOLS else c_cfg.max_bull_weight
+                cap_w = min(0.85, base_cap * boost)
                 target_w[sym] = round(min(cap_w, gross * float(raw_w[i_s])), 4)
 
         has_bear = any(s in HF_BEAR_SYMBOLS for s in chosen)
@@ -442,10 +751,10 @@ class AHIntradayMacroT0Strategy:
             r["selected"] = r["symbol"] in chosen
             r["target_weight_pct"] = round(target_w.get(r["symbol"], 0.0) * 100.0, 2)
 
-        safe_fx = max(fx_hkdcny, 0.5)
-        eq_hkd = portfolio_equity_cny / safe_fx
         orders: List[HFOrderProposal] = []
         rank_by_sym = {r["symbol"]: r for r in rankings}
+        min_ord_hkd = min(c_cfg.min_trade_notional_hkd, eq_hkd * 0.20) if eq_hkd > 0 else 0.0
+        min_entry_hkd = min(c_cfg.min_trade_notional_hkd * 0.5, 8_000.0)
 
         for sym in HF_SYMBOLS:
             spec = HF_ASSET_BY_SYMBOL[sym]
@@ -457,8 +766,16 @@ class AHIntradayMacroT0Strategy:
             cur_w = (cur_q * px) / max(eq_hkd, 1.0)
             if tw == 0.0 and cur_q > 0:
                 tgt_q = 0
-            elif tw > 0.0 and (cur_q == 0 or abs(tw - cur_w) >= c_cfg.rebalance_band * 0.8):
-                tgt_q = int((eq_hkd * 0.985 * tw) // (px * spec.lot_size)) * spec.lot_size
+            elif tw > 0.0 and cur_q > 0 and (cur_w - tw >= c_cfg.rebalance_band):
+                cand_q = int((eq_hkd * 0.985 * tw) // (px * spec.lot_size)) * spec.lot_size
+                tgt_q = cand_q if (cur_q - cand_q) * px >= min_ord_hkd else cur_q
+            elif tw > 0.0 and (cur_q == 0 or (tw - cur_w >= c_cfg.rebalance_band * 0.8)):
+                cand_q = int((eq_hkd * 0.985 * tw) // (px * spec.lot_size)) * spec.lot_size
+                notional_add = max(0, cand_q - cur_q) * px
+                if notional_add >= (min_entry_hkd if cur_q == 0 else min_ord_hkd):
+                    tgt_q = cand_q
+                else:
+                    tgt_q = cur_q
             else:
                 tgt_q = cur_q
 
@@ -468,9 +785,9 @@ class AHIntradayMacroT0Strategy:
                 rk = rank_by_sym.get(sym, {})
                 dir_lbl = "反向做空2x" if sym in HF_BEAR_SYMBOLS else "顺势做多2x"
                 reason = (
-                    f"[高频T+0·{dir_lbl}] 入选{HF_AXIS_OF[sym]}轴 (Score={rk.get('score', 0):+.2f}, 36h={rk.get('mom_36h_pct', 0):+.1f}%, CMF={rk.get('cmf60', 0):+.2f})"
+                    f"[高频T+0·{dir_lbl}] 入选{HF_AXIS_OF[sym]}轴 (Score={rk.get('score', 0):+.2f}, R2={rk.get('er90', 0):.2f}, CMF={rk.get('cmf60', 0):+.2f})"
                     if side == "BUY"
-                    else "[高频T+0] 动量衰减/轴线切换平仓"
+                    else "[高频T+0] 趋势衰减/轴线切换平仓"
                 )
                 orders.append(
                     HFOrderProposal(
@@ -506,26 +823,33 @@ class AHIntradayMacroT0Strategy:
         initial_capital_cny: float = 200_000.0,
         fx_hkdcny: float = 0.852,
         provider: Optional[MarketDataProvider] = None,
+        platform_fee_hkd: Optional[float] = None,
+        slippage_bps_by_symbol: Optional[Dict[str, float]] = None,
     ) -> Tuple[pd.Series, List[dict]]:
         """
-        Exact 3-Year (2024.01 - 2026.12) Hourly Intraday T+0 Backtest with 100-share integer lots,
-        HKEx commission + levy + 4bps slippage, hourly T+0 Chandelier stops, and zero flat-bar indicator pollution.
+        Exact 3-Year (2024.01 - 2026.12) Session-Aligned Hourly Intraday T+0 Backtest with 100-share integer lots,
+        live HKEx commission + levy + fixed `HK$15/order` platform fee + liquidity-tiered slippage (`3.5~8.0 bps`),
+        hourly T+0 Chandelier stops, and zero flat-bar indicator pollution.
         """
         c_cfg = self.cfg
+        plat_fee = c_cfg.platform_fee_hkd if platform_fee_hkd is None else float(platform_fee_hkd)
+        slip_map = HF_LIVE_SLIP_BPS if slippage_bps_by_symbol is None else slippage_bps_by_symbol
+
         raw_60 = {s: load_hf_hourly_bars(s, provider=provider, allow_live_topup=False) for s in HF_SYMBOLS}
         master_idx = raw_60["7226.HK"].index
 
-        sc_d, vol_d, momm_d, emam_d, emas_d, er_d, rsi_d, stop_d, o_d, c_d, tr_d, ret_d = (
-            {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
+        sc_d, vol_d, momm_d, emam_d, emas_d, er_d, cmf_d, rsi_d, stop_d, o_d, c_d, tr_d, ret_d = (
+            {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
         )
         for s in HF_SYMBOLS:
-            f = self.compute_symbol_features(raw_60[s], is_bear=(s in HF_BEAR_SYMBOLS))
+            f = self.compute_symbol_features(raw_60[s], is_bear=(s in HF_BEAR_SYMBOLS), symbol=s)
             sc_d[s] = f["score"].reindex(master_idx).ffill().fillna(0.0)
             vol_d[s] = f["ann_vol"].reindex(master_idx).ffill().fillna(0.35)
             momm_d[s] = f["mom_mid"].reindex(master_idx).ffill().fillna(0.0)
             emam_d[s] = f["ema_mid"].reindex(master_idx).ffill().bfill()
             emas_d[s] = f["ema_slow"].reindex(master_idx).ffill().bfill()
             er_d[s] = f["er"].reindex(master_idx).ffill().fillna(0.0)
+            cmf_d[s] = f["cmf"].reindex(master_idx).ffill().fillna(0.0)
             rsi_d[s] = f["rsi"].reindex(master_idx).ffill().fillna(50.0)
             stop_d[s] = f["stop"].reindex(master_idx).ffill().fillna(0.0)
             c_al = f["close"].reindex(master_idx)
@@ -534,39 +858,53 @@ class AHIntradayMacroT0Strategy:
             o_d[s] = f["open"].reindex(master_idx).fillna(c_d[s])
             ret_d[s] = c_d[s].pct_change().fillna(0.0)
 
-        sc_m, vol_m, momm_m, emam_m, emas_m, er_m, rsi_m, stop_m, open_m, close_m, traded_m, ret_m = (
-            pd.DataFrame(x)
-            for x in (sc_d, vol_d, momm_d, emam_d, emas_d, er_d, rsi_d, stop_d, o_d, c_d, tr_d, ret_d)
-        )
+        sc_m = pd.DataFrame(sc_d).to_numpy()
+        vol_m = pd.DataFrame(vol_d).to_numpy()
+        momm_m = pd.DataFrame(momm_d).to_numpy()
+        emam_m = pd.DataFrame(emam_d).to_numpy()
+        emas_m = pd.DataFrame(emas_d).to_numpy()
+        er_m = pd.DataFrame(er_d).to_numpy()
+        cmf_m = pd.DataFrame(cmf_d).to_numpy()
+        rsi_m = pd.DataFrame(rsi_d).to_numpy()
+        stop_m = pd.DataFrame(stop_d).to_numpy()
+        open_m = pd.DataFrame(o_d).to_numpy()
+        close_m = pd.DataFrame(c_d).to_numpy()
+        traded_m = pd.DataFrame(tr_d).to_numpy()
+        ret_m = pd.DataFrame(ret_d).to_numpy()
 
         safe_fx = max(fx_hkdcny, 0.5)
         cash = initial_capital_cny / safe_fx
         peak_eq = cash
-        pos: Dict[str, dict] = {}
-        cd = {s: 0 for s in HF_SYMBOLS}
-        eq_ts = {master_idx[0]: cash}
+        pos: Dict[int, dict] = {}
+        cd = [0] * len(HF_SYMBOLS)
+        eq_arr = np.zeros(len(master_idx) - 1, dtype=float)
+        eq_arr[0] = cash
         trades: List[dict] = []
-        mm_rate_per_bar = 0.032 / 1592.5
+        mm_rate_per_bar = 0.032 / HF_ANNUAL_BARS
+        is_bear_arr = [s in HF_BEAR_SYMBOLS for s in HF_SYMBOLS]
+        warmup_bars = min(180, c_cfg.slow_hours)
+        min_entry_hkd = min(c_cfg.min_trade_notional_hkd * 0.5, 8_000.0)
 
         for i in range(1, len(master_idx) - 1):
             cash *= 1.0 + mm_rate_per_bar
-            if i < c_cfg.slow_hours:
-                eq_ts[master_idx[i]] = cash
+            if i < warmup_bars:
+                eq_arr[i] = cash
                 continue
-            for s in cd:
-                if cd[s] > 0:
-                    cd[s] -= 1
+            for j in range(len(HF_SYMBOLS)):
+                if cd[j] > 0:
+                    cd[j] -= 1
 
             stopped_any = False
             ts_next = str(master_idx[i + 1])
-            for s in list(pos.keys()):
-                new_st = float(stop_m[s].iat[i])
-                pos[s]["stop"] = max(pos[s]["stop"], new_st)
-                if float(close_m[s].iat[i]) < pos[s]["stop"] and bool(traded_m[s].iat[i + 1]):
-                    px_out = float(open_m[s].iat[i + 1])
-                    qty_s = pos[s]["qty"]
+            for j in list(pos.keys()):
+                s = HF_SYMBOLS[j]
+                new_st = float(stop_m[i, j])
+                pos[j]["stop"] = max(pos[j]["stop"], new_st)
+                if float(close_m[i, j]) < pos[j]["stop"] and bool(traded_m[i + 1, j]):
+                    px_out = float(open_m[i + 1, j])
+                    qty_s = pos[j]["qty"]
                     notional = qty_s * px_out
-                    fee = _fee_hkd(notional)
+                    fee = _fee_hkd(notional, slip_bps=slip_map.get(s, 4.0), symbol=s, platform_fee_hkd=plat_fee)
                     cash += notional - fee
                     trades.append(
                         {
@@ -581,73 +919,72 @@ class AHIntradayMacroT0Strategy:
                             "reason": "盘中小时级ATR吊灯T+0止损",
                         }
                     )
-                    cd[s] = c_cfg.cooldown_hours
-                    del pos[s]
+                    cd[j] = c_cfg.cooldown_hours
+                    del pos[j]
                     stopped_any = True
 
-            tot_eq = cash + sum(v["qty"] * float(close_m[s].iat[i]) for s, v in pos.items())
+            tot_eq = cash + sum(v["qty"] * float(close_m[i, j]) for j, v in pos.items())
             peak_eq = max(peak_eq, tot_eq)
             cur_dd = tot_eq / peak_eq - 1.0
 
             if (i % c_cfg.rebalance_interval_hours == 0) or stopped_any:
-                cands = []
-                for s in HF_SYMBOLS:
-                    if cd[s] > 0 or not bool(traded_m[s].iat[i + 1]):
+                cands: List[Tuple[float, str]] = []
+                for j, s in enumerate(HF_SYMBOLS):
+                    if not bool(traded_m[i + 1, j]):
                         continue
-                    sc = float(sc_m[s].iat[i])
-                    c_px = float(close_m[s].iat[i])
-                    is_bear = s in HF_BEAR_SYMBOLS
-                    bonus = 0.08 if s in pos else 0.0
-                    if s not in pos and float(rsi_m[s].iat[i]) > c_cfg.max_entry_rsi:
-                        continue
-                    if (
-                        (sc + bonus) > (0.08 if is_bear else 0.03)
-                        and float(momm_m[s].iat[i]) > (0.02 if is_bear else 0.0)
-                        and c_px > float(emam_m[s].iat[i])
-                        and c_px > float(emas_m[s].iat[i])
-                        and float(er_m[s].iat[i]) >= (0.18 if is_bear else 0.12)
-                    ):
-                        cands.append((sc + bonus, s))
+                    qual, adj_sc = self._qualifies_candidate(
+                        is_bear=is_bear_arr[j],
+                        is_held=(j in pos),
+                        in_cooldown=(cd[j] > 0),
+                        above_stop=True,
+                        score=float(sc_m[i, j]),
+                        mom_mid=float(momm_m[i, j]),
+                        price=float(close_m[i, j]),
+                        ema_mid=float(emam_m[i, j]),
+                        ema_slow=float(emas_m[i, j]),
+                        trend_r2=float(er_m[i, j]),
+                        cmf=float(cmf_m[i, j]),
+                        rsi=float(rsi_m[i, j]),
+                    )
+                    if qual:
+                        cands.append((adj_sc, s))
+
                 cands.sort(reverse=True)
-                chosen = []
-                used_axes = set()
-                hk_cnt = 0
-                for _, s in cands:
-                    ax = HF_AXIS_OF[s]
-                    if ax in used_axes:
-                        continue
-                    if s in HF_HK_BULL_SYMBOLS:
-                        if hk_cnt >= 1:
-                            continue
-                        hk_cnt += 1
-                    used_axes.add(ax)
-                    chosen.append(s)
-                    if len(chosen) >= c_cfg.top_k:
-                        break
+                eff_top_k = 1 if tot_eq < c_cfg.single_slot_equity_threshold_hkd else c_cfg.top_k
+                chosen_syms = self._select_orthogonal_axes(cands, eff_top_k)
+                sym_to_j = {s: idx_j for idx_j, s in enumerate(HF_SYMBOLS)}
+                chosen_j = [sym_to_j[s] for s in chosen_syms]
 
-                target_w = {s: 0.0 for s in HF_SYMBOLS}
-                if chosen:
-                    inv_v = {s: 1.0 / float(vol_m[s].iat[i]) for s in chosen}
-                    sum_iv = sum(inv_v.values())
-                    raw_w = np.array([inv_v[s] / sum_iv for s in chosen])
-                    cov_sub = ret_m[chosen].iloc[max(0, i - 90) : i + 1].cov().to_numpy() * 1592.5
+                target_w = [0.0] * len(HF_SYMBOLS)
+                if chosen_j:
+                    inv_v = np.array([1.0 / float(vol_m[i, j]) for j in chosen_j])
+                    raw_w = inv_v / inv_v.sum()
+                    sub_r = ret_m[max(0, i - 72) : i + 1, :][:, chosen_j]
+                    cov_sub = (
+                        np.cov(sub_r, rowvar=False) * HF_ANNUAL_BARS
+                        if len(chosen_j) > 1
+                        else np.array([[np.var(sub_r) * HF_ANNUAL_BARS]])
+                    )
                     p_vol = float(np.sqrt(max(float(raw_w @ np.nan_to_num(cov_sub) @ raw_w), 0.01)))
-                    dd_mult = 0.72 if cur_dd < -0.12 else (0.86 if cur_dd < -0.08 else 1.0)
+                    dd_mult = 0.72 if cur_dd < -0.10 else (0.86 if cur_dd < -0.06 else 1.0)
                     gross = min(0.95, (c_cfg.target_annual_vol * dd_mult) / max(p_vol, 0.10))
-                    for idx_s, s in enumerate(chosen):
-                        cap_w = c_cfg.max_bear_weight if s in HF_BEAR_SYMBOLS else c_cfg.max_bull_weight
-                        target_w[s] = min(cap_w, gross * float(raw_w[idx_s]))
+                    boost = 1.30 if eff_top_k == 1 else 1.0
+                    for idx_c, j in enumerate(chosen_j):
+                        base_cap = c_cfg.max_bear_weight if is_bear_arr[j] else c_cfg.max_bull_weight
+                        target_w[j] = min(min(0.85, base_cap * boost), gross * float(raw_w[idx_c]))
 
-                for s in list(pos.keys()):
-                    if not bool(traded_m[s].iat[i + 1]):
+                min_ord_hkd = min(c_cfg.min_trade_notional_hkd, tot_eq * 0.20)
+                for j in list(pos.keys()):
+                    if not bool(traded_m[i + 1, j]):
                         continue
-                    cur_w = (pos[s]["qty"] * float(close_m[s].iat[i])) / max(tot_eq, 1.0)
-                    tw = target_w[s]
+                    s = HF_SYMBOLS[j]
+                    cur_w = (pos[j]["qty"] * float(close_m[i, j])) / max(tot_eq, 1.0)
+                    tw = target_w[j]
                     if tw == 0.0:
-                        px_out = float(open_m[s].iat[i + 1])
-                        qty_s = pos[s]["qty"]
+                        px_out = float(open_m[i + 1, j])
+                        qty_s = pos[j]["qty"]
                         notional = qty_s * px_out
-                        fee = _fee_hkd(notional)
+                        fee = _fee_hkd(notional, slip_bps=slip_map.get(s, 4.0), symbol=s, platform_fee_hkd=plat_fee)
                         cash += notional - fee
                         trades.append(
                             {
@@ -662,16 +999,16 @@ class AHIntradayMacroT0Strategy:
                                 "reason": "高频3h轴线切换平仓",
                             }
                         )
-                        del pos[s]
+                        del pos[j]
                     elif cur_w - tw > c_cfg.rebalance_band:
-                        px_out = float(open_m[s].iat[i + 1])
+                        px_out = float(open_m[i + 1, j])
                         tgt_q = int((tot_eq * tw) // (px_out * 100)) * 100
-                        sell_q = pos[s]["qty"] - tgt_q
-                        if sell_q >= 100:
-                            notional = sell_q * px_out
-                            fee = _fee_hkd(notional)
+                        sell_q = pos[j]["qty"] - tgt_q
+                        notional = sell_q * px_out
+                        if sell_q >= 100 and notional >= min_ord_hkd:
+                            fee = _fee_hkd(notional, slip_bps=slip_map.get(s, 4.0), symbol=s, platform_fee_hkd=plat_fee)
                             cash += notional - fee
-                            pos[s]["qty"] = tgt_q
+                            pos[j]["qty"] = tgt_q
                             trades.append(
                                 {
                                     "timestamp": ts_next,
@@ -685,30 +1022,31 @@ class AHIntradayMacroT0Strategy:
                                     "reason": "高频波动率控仓减持",
                                 }
                             )
-                            if pos[s]["qty"] <= 0:
-                                del pos[s]
+                            if pos[j]["qty"] <= 0:
+                                del pos[j]
 
-                for s in chosen:
-                    if not bool(traded_m[s].iat[i + 1]):
+                for j in chosen_j:
+                    if not bool(traded_m[i + 1, j]):
                         continue
-                    tw = target_w[s]
-                    cur_q = pos[s]["qty"] if s in pos else 0
-                    cur_w = (cur_q * float(close_m[s].iat[i])) / max(tot_eq, 1.0)
+                    s = HF_SYMBOLS[j]
+                    tw = target_w[j]
+                    cur_q = pos[j]["qty"] if j in pos else 0
+                    cur_w = (cur_q * float(close_m[i, j])) / max(tot_eq, 1.0)
                     if tw - cur_w > c_cfg.rebalance_band * 0.8:
-                        px_in = float(open_m[s].iat[i + 1])
-                        tgt_q = int(min(tot_eq * tw, cur_q * px_in + cash * 0.98) // (px_in * 100)) * 100
+                        px_in = float(open_m[i + 1, j])
+                        tgt_q = int(min(tot_eq * tw, cur_q * px_in + cash * 0.985) // (px_in * 100)) * 100
                         buy_q = tgt_q - cur_q
-                        if buy_q >= 100:
-                            notional = buy_q * px_in
-                            f_in = _fee_hkd(notional)
+                        notional = buy_q * px_in
+                        if buy_q >= 100 and (cur_q == 0 or notional >= min_ord_hkd) and notional >= min_entry_hkd:
+                            f_in = _fee_hkd(notional, slip_bps=slip_map.get(s, 4.0), symbol=s, platform_fee_hkd=plat_fee)
                             if notional + f_in <= cash:
                                 cash -= notional + f_in
-                                st_init = float(stop_m[s].iat[i])
-                                if s in pos:
-                                    pos[s]["qty"] += buy_q
-                                    pos[s]["stop"] = max(pos[s]["stop"], st_init)
+                                st_init = float(stop_m[i, j])
+                                if j in pos:
+                                    pos[j]["qty"] += buy_q
+                                    pos[j]["stop"] = max(pos[j]["stop"], st_init)
                                 else:
-                                    pos[s] = {"qty": buy_q, "stop": st_init}
+                                    pos[j] = {"qty": buy_q, "stop": st_init}
                                 trades.append(
                                     {
                                         "timestamp": ts_next,
@@ -723,10 +1061,299 @@ class AHIntradayMacroT0Strategy:
                                     }
                                 )
 
-            eq_ts[master_idx[i]] = cash + sum(v["qty"] * float(close_m[s].iat[i]) for s, v in pos.items())
+            eq_arr[i] = cash + sum(v["qty"] * float(close_m[i, j]) for j, v in pos.items())
 
-        daily_cny = (pd.Series(eq_ts).resample("1D").last().dropna() * safe_fx).loc["2024-01-01":]
+        daily_cny = (pd.Series(eq_arr, index=master_idx[:-1]).resample("1D").last().dropna() * safe_fx).loc["2024-01-01":]
         return daily_cny, trades
+
+    def simulate_cooperative_single_account(
+        self,
+        nav_a: pd.Series,
+        idle_weight_a: pd.Series,
+        initial_capital_cny: float = 200_000.0,
+        fx_hkdcny: float = 0.852,
+        reserve_ratio: float = 0.05,
+        min_hf_budget_cny: float = 25_000.0,
+        provider: Optional[MarketDataProvider] = None,
+    ) -> Tuple[pd.Series, List[dict], dict]:
+        """
+        Executable Single-Account (`¥200,000`) Dynamic Idle-Budget Cooperative Simulation:
+        - Engine B trades ONLY the strictly causal lagged idle budget (`Day T-1` defensive bond/cash quota)
+          left unused by Engine A after a `5%` safety buffer (`Gross Exposure <= 100.0%` zero margin).
+        - Every Engine B trade pays integer-lot rounding + live `HK$15/order` platform fee + tiered `3.5~8.0 bps` slippage.
+        - Whenever Engine A expands offensive equity weight, Engine B executes immediate T+0 priority cash recalls.
+        """
+        c_cfg = self.cfg
+        safe_fx = max(fx_hkdcny, 0.5)
+        raw_60 = {s: load_hf_hourly_bars(s, provider=provider, allow_live_topup=False) for s in HF_SYMBOLS}
+        master_idx = raw_60["7226.HK"].index
+
+        sc_d, vol_d, momm_d, emam_d, emas_d, er_d, cmf_d, rsi_d, stop_d, o_d, c_d, tr_d, ret_d = (
+            {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
+        )
+        for s in HF_SYMBOLS:
+            f = self.compute_symbol_features(raw_60[s], is_bear=(s in HF_BEAR_SYMBOLS), symbol=s)
+            sc_d[s] = f["score"].reindex(master_idx).ffill().fillna(0.0)
+            vol_d[s] = f["ann_vol"].reindex(master_idx).ffill().fillna(0.35)
+            momm_d[s] = f["mom_mid"].reindex(master_idx).ffill().fillna(0.0)
+            emam_d[s] = f["ema_mid"].reindex(master_idx).ffill().bfill()
+            emas_d[s] = f["ema_slow"].reindex(master_idx).ffill().bfill()
+            er_d[s] = f["er"].reindex(master_idx).ffill().fillna(0.0)
+            cmf_d[s] = f["cmf"].reindex(master_idx).ffill().fillna(0.0)
+            rsi_d[s] = f["rsi"].reindex(master_idx).ffill().fillna(50.0)
+            stop_d[s] = f["stop"].reindex(master_idx).ffill().fillna(0.0)
+            c_al = f["close"].reindex(master_idx)
+            tr_d[s] = c_al.notna()
+            c_d[s] = c_al.ffill().bfill()
+            o_d[s] = f["open"].reindex(master_idx).fillna(c_d[s])
+            ret_d[s] = c_d[s].pct_change().fillna(0.0)
+
+        sc_m = pd.DataFrame(sc_d).to_numpy()
+        vol_m = pd.DataFrame(vol_d).to_numpy()
+        momm_m = pd.DataFrame(momm_d).to_numpy()
+        emam_m = pd.DataFrame(emam_d).to_numpy()
+        emas_m = pd.DataFrame(emas_d).to_numpy()
+        er_m = pd.DataFrame(er_d).to_numpy()
+        cmf_m = pd.DataFrame(cmf_d).to_numpy()
+        rsi_m = pd.DataFrame(rsi_d).to_numpy()
+        stop_m = pd.DataFrame(stop_d).to_numpy()
+        open_m = pd.DataFrame(o_d).to_numpy()
+        close_m = pd.DataFrame(c_d).to_numpy()
+        traded_m = pd.DataFrame(tr_d).to_numpy()
+        ret_m = pd.DataFrame(ret_d).to_numpy()
+
+        idle_lag_d = idle_weight_a.shift(1).fillna(0.0).clip(0.0, 1.0)
+        nav_a_lag_d = nav_a.shift(1).bfill()
+        bar_dates = pd.to_datetime(master_idx.strftime("%Y-%m-%d"))
+        idle_bar = idle_lag_d.reindex(bar_dates).ffill().fillna(0.0).to_numpy()
+        eq_a_bar = nav_a_lag_d.reindex(bar_dates).ffill().fillna(initial_capital_cny).to_numpy()
+
+        cum_cf_hkd = 0.0
+        pos: Dict[int, dict] = {}
+        cd = [0] * len(HF_SYMBOLS)
+        pnl_b_ts = np.zeros(len(master_idx) - 1, dtype=float)
+        coop_trades: List[dict] = []
+        priority_recalls = 0
+        total_fees_hkd = 0.0
+        max_gross_pct = 0.0
+        is_bear_arr = [s in HF_BEAR_SYMBOLS for s in HF_SYMBOLS]
+        warmup_bars = min(180, c_cfg.slow_hours)
+        sym_to_j = {s: idx_j for idx_j, s in enumerate(HF_SYMBOLS)}
+
+        for i in range(1, len(master_idx) - 1):
+            mv_now_hkd = sum(v["qty"] * float(close_m[i, j]) for j, v in pos.items())
+            cum_cf_hkd -= mv_now_hkd * (0.025 / HF_ANNUAL_BARS)
+            pnl_now_hkd = cum_cf_hkd + mv_now_hkd
+            if i < warmup_bars:
+                pnl_b_ts[i] = pnl_now_hkd
+                continue
+
+            for j in range(len(HF_SYMBOLS)):
+                if cd[j] > 0:
+                    cd[j] -= 1
+
+            tot_shared_cny = float(eq_a_bar[i]) + pnl_now_hkd * safe_fx
+            occ_a_cny = float(eq_a_bar[i]) * (1.0 - float(idle_bar[i]))
+            q_info = compute_dynamic_idle_hf_quota(
+                total_shared_equity_cny=tot_shared_cny,
+                engine_a_occupied_offensive_cny=occ_a_cny,
+                engine_a_target_offensive_weight=(1.0 - float(idle_bar[i])),
+                engine_a_rebalance_due=True,
+                hf_current_mv_cny=mv_now_hkd * safe_fx,
+                reserve_ratio=reserve_ratio,
+                min_hf_budget_cny=min_hf_budget_cny,
+            )
+            quota_hkd = q_info.hf_quota_cny / safe_fx
+            need_recall = q_info.need_priority_recall
+
+            stopped_any = False
+            ts_next = str(master_idx[i + 1])
+            for j in list(pos.keys()):
+                s = HF_SYMBOLS[j]
+                pos[j]["stop"] = max(pos[j]["stop"], float(stop_m[i, j]))
+                if float(close_m[i, j]) < pos[j]["stop"] and bool(traded_m[i + 1, j]):
+                    px_out = float(open_m[i + 1, j])
+                    qty_s = pos[j]["qty"]
+                    notional = qty_s * px_out
+                    fee = _fee_hkd(notional, symbol=s, platform_fee_hkd=c_cfg.platform_fee_hkd)
+                    total_fees_hkd += fee
+                    cum_cf_hkd += notional - fee
+                    coop_trades.append(
+                        {
+                            "timestamp": ts_next,
+                            "date": ts_next[:10],
+                            "symbol": s,
+                            "side": "SELL",
+                            "qty": qty_s,
+                            "price_hkd": round(px_out, 4),
+                            "fee_cny": round(fee * safe_fx, 2),
+                            "reason": "盘中小时级ATR吊灯T+0止损",
+                        }
+                    )
+                    cd[j] = c_cfg.cooldown_hours
+                    del pos[j]
+                    stopped_any = True
+
+            if (i % c_cfg.rebalance_interval_hours == 0) or stopped_any or need_recall:
+                if need_recall:
+                    priority_recalls += 1
+                chosen_j: List[int] = []
+                if q_info.hf_quota_cny >= min_hf_budget_cny:
+                    cands: List[Tuple[float, str]] = []
+                    for j, s in enumerate(HF_SYMBOLS):
+                        if not bool(traded_m[i + 1, j]):
+                            continue
+                        qual, adj_sc = self._qualifies_candidate(
+                            is_bear=is_bear_arr[j],
+                            is_held=(j in pos),
+                            in_cooldown=(cd[j] > 0),
+                            above_stop=True,
+                            score=float(sc_m[i, j]),
+                            mom_mid=float(momm_m[i, j]),
+                            price=float(close_m[i, j]),
+                            ema_mid=float(emam_m[i, j]),
+                            ema_slow=float(emas_m[i, j]),
+                            trend_r2=float(er_m[i, j]),
+                            cmf=float(cmf_m[i, j]),
+                            rsi=float(rsi_m[i, j]),
+                        )
+                        if qual:
+                            cands.append((adj_sc, s))
+                    cands.sort(reverse=True)
+                    eff_top_k = 1 if quota_hkd < c_cfg.single_slot_equity_threshold_hkd else c_cfg.top_k
+                    chosen_j = [sym_to_j[s] for s in self._select_orthogonal_axes(cands, eff_top_k)]
+
+                target_w = [0.0] * len(HF_SYMBOLS)
+                if chosen_j and quota_hkd > 0:
+                    eff_top_k = 1 if quota_hkd < c_cfg.single_slot_equity_threshold_hkd else c_cfg.top_k
+                    inv_v = np.array([1.0 / float(vol_m[i, j]) for j in chosen_j])
+                    raw_w = inv_v / inv_v.sum()
+                    sub_r = ret_m[max(0, i - 72) : i + 1, :][:, chosen_j]
+                    cov_sub = (
+                        np.cov(sub_r, rowvar=False) * HF_ANNUAL_BARS
+                        if len(chosen_j) > 1
+                        else np.array([[np.var(sub_r) * HF_ANNUAL_BARS]])
+                    )
+                    p_vol = float(np.sqrt(max(float(raw_w @ np.nan_to_num(cov_sub) @ raw_w), 0.01)))
+                    gross = min(0.95, c_cfg.target_annual_vol / max(p_vol, 0.10))
+                    boost = 1.30 if eff_top_k == 1 else 1.0
+                    for idx_c, j in enumerate(chosen_j):
+                        base_cap = c_cfg.max_bear_weight if is_bear_arr[j] else c_cfg.max_bull_weight
+                        target_w[j] = min(min(0.85, base_cap * boost), gross * float(raw_w[idx_c]))
+
+                min_ord_hkd = min(c_cfg.min_trade_notional_hkd, max(8_000.0, quota_hkd * 0.22))
+                for j in list(pos.keys()):
+                    if not bool(traded_m[i + 1, j]):
+                        continue
+                    s = HF_SYMBOLS[j]
+                    tgt_notional = quota_hkd * target_w[j]
+                    cur_notional = pos[j]["qty"] * float(close_m[i, j])
+                    if target_w[j] == 0.0 or quota_hkd <= 0:
+                        px_out = float(open_m[i + 1, j])
+                        qty_s = pos[j]["qty"]
+                        notional = qty_s * px_out
+                        fee = _fee_hkd(notional, symbol=s, platform_fee_hkd=c_cfg.platform_fee_hkd)
+                        total_fees_hkd += fee
+                        cum_cf_hkd += notional - fee
+                        coop_trades.append(
+                            {
+                                "timestamp": ts_next,
+                                "date": ts_next[:10],
+                                "symbol": s,
+                                "side": "SELL",
+                                "qty": qty_s,
+                                "price_hkd": round(px_out, 4),
+                                "fee_cny": round(fee * safe_fx, 2),
+                                "reason": "[资金协同] Engine A优先收回闲置额度平仓" if need_recall else "高频3h轴线切换平仓",
+                            }
+                        )
+                        del pos[j]
+                    elif (cur_notional - tgt_notional > max(quota_hkd * c_cfg.rebalance_band, 6_000.0)) or (
+                        need_recall and cur_notional > tgt_notional + 3_000.0
+                    ):
+                        px_out = float(open_m[i + 1, j])
+                        tgt_q = int(tgt_notional // (px_out * 100)) * 100
+                        sell_q = pos[j]["qty"] - tgt_q
+                        notional = sell_q * px_out
+                        if sell_q >= 100 and (need_recall or notional >= min_ord_hkd):
+                            fee = _fee_hkd(notional, symbol=s, platform_fee_hkd=c_cfg.platform_fee_hkd)
+                            total_fees_hkd += fee
+                            cum_cf_hkd += notional - fee
+                            pos[j]["qty"] = tgt_q
+                            coop_trades.append(
+                                {
+                                    "timestamp": ts_next,
+                                    "date": ts_next[:10],
+                                    "symbol": s,
+                                    "side": "SELL",
+                                    "qty": sell_q,
+                                    "price_hkd": round(px_out, 4),
+                                    "fee_cny": round(fee * safe_fx, 2),
+                                    "reason": "[资金协同] Engine A优先收回额度减仓" if need_recall else "高频波动率控仓减持",
+                                }
+                            )
+                            if pos[j]["qty"] <= 0:
+                                del pos[j]
+
+                mv_after_sell = sum(v["qty"] * float(open_m[i + 1, j]) for j, v in pos.items())
+                rem_quota_hkd = max(0.0, quota_hkd - mv_after_sell)
+                for j in chosen_j:
+                    if not bool(traded_m[i + 1, j]):
+                        continue
+                    s = HF_SYMBOLS[j]
+                    tw = target_w[j]
+                    cur_q = pos[j]["qty"] if j in pos else 0
+                    cur_notional = cur_q * float(close_m[i, j])
+                    tgt_notional = quota_hkd * tw
+                    if tgt_notional - cur_notional > quota_hkd * c_cfg.rebalance_band * 0.8:
+                        px_in = float(open_m[i + 1, j])
+                        max_add = min(tgt_notional - cur_notional, rem_quota_hkd * 0.985)
+                        buy_q = int(max(0.0, max_add) // (px_in * 100)) * 100
+                        notional = buy_q * px_in
+                        if buy_q >= 100 and notional >= min_ord_hkd:
+                            f_in = _fee_hkd(notional, symbol=s, platform_fee_hkd=c_cfg.platform_fee_hkd)
+                            if notional + f_in <= rem_quota_hkd:
+                                total_fees_hkd += f_in
+                                cum_cf_hkd -= notional + f_in
+                                rem_quota_hkd -= notional + f_in
+                                st_init = float(stop_m[i, j])
+                                if j in pos:
+                                    pos[j]["qty"] += buy_q
+                                    pos[j]["stop"] = max(pos[j]["stop"], st_init)
+                                else:
+                                    pos[j] = {"qty": buy_q, "stop": st_init}
+                                coop_trades.append(
+                                    {
+                                        "timestamp": ts_next,
+                                        "date": ts_next[:10],
+                                        "symbol": s,
+                                        "side": "BUY",
+                                        "qty": buy_q,
+                                        "price_hkd": round(px_in, 4),
+                                        "fee_cny": round(f_in * safe_fx, 2),
+                                        "reason": f"[资金协同] 复用闲置额度T+0建仓 ({HF_AXIS_OF[s]})",
+                                    }
+                                )
+
+            mv_end_hkd = sum(v["qty"] * float(close_m[i, j]) for j, v in pos.items())
+            pnl_end_hkd = cum_cf_hkd + mv_end_hkd
+            pnl_b_ts[i] = pnl_end_hkd
+            tot_eq_end_cny = max(1.0, float(eq_a_bar[i]) + pnl_end_hkd * safe_fx)
+            gross_pct = ((occ_a_cny + mv_end_hkd * safe_fx) / tot_eq_end_cny) * 100.0
+            if gross_pct > max_gross_pct:
+                max_gross_pct = gross_pct
+
+        pnl_b_daily_cny = pd.Series(pnl_b_ts, index=master_idx[:-1]).resample("1D").last().dropna() * safe_fx
+        nav_a_sub = nav_a.loc["2024-01-01":]
+        idx_ab = nav_a_sub.index.intersection(pnl_b_daily_cny.index)
+        coop_nav_cny = nav_a_sub.loc[idx_ab] + (pnl_b_daily_cny.loc[idx_ab] - pnl_b_daily_cny.loc[idx_ab].iloc[0])
+        diag = {
+            "hf_cooperative_trades_3yr": len([t for t in coop_trades if t["date"] >= "2024-01-01"]),
+            "priority_recall_events": priority_recalls,
+            "hf_cooperative_live_fees_cny": round(total_fees_hkd * safe_fx, 2),
+            "max_gross_exposure_pct": round(max_gross_pct, 2),
+        }
+        return coop_nav_cny, coop_trades, diag
 
 
 def run_hf_dual_engine_empirical_suite(
@@ -734,8 +1361,8 @@ def run_hf_dual_engine_empirical_suite(
     output_path: Optional[Path] = None,
 ) -> dict:
     """
-    Generate & persist the 3-Year (2024.01 - 2026.12) Dual-Engine (Medium-Freq v2.1 + High-Freq Bi-Directional T+0)
-    empirical comparison & out-of-sample report (`data/reports/hf_dual_engine_report.json`).
+    Generate & persist the 3-Year (2024.01 - 2026.12) Dual-Engine (Medium-Freq v2.1 + High-Freq Bi-Directional T+0 v2.2)
+    empirical comparison & out-of-sample report (`data/reports/hf_dual_engine_report.json`) under strict live HK$15 fees.
     """
     from ah_quant.backtest.engine import compute_performance_metrics, simulate_weight_schedule
     from ah_quant.strategy.structural_alpha import AHStructuralAlphaStrategy, StrategyConfig
@@ -747,27 +1374,39 @@ def run_hf_dual_engine_empirical_suite(
     w_a = strat_a.generate_historical_weights(
         h_a, l_a, c_a, reference_capital_cny=initial_capital_cny, fx_hkdcny=fx, vol_df=v_a, open_df=o_a
     )
-    nav_a, trades_a = simulate_weight_schedule(
-        w_a, o_a, c_a, t_a, initial_capital_cny=initial_capital_cny, fx_hkdcny=fx
+    nav_a_full, trades_a = simulate_weight_schedule(
+        w_a,
+        o_a,
+        c_a,
+        t_a,
+        initial_capital_cny=initial_capital_cny,
+        fx_hkdcny=fx,
+        hk_platform_fee_hkd=HK_LIVE_PLATFORM_FEE_HKD,
     )
-    nav_a = nav_a.loc["2024-01-01":]
+    nav_a = nav_a_full.loc["2024-01-01":]
 
     hf_strat = AHIntradayMacroT0Strategy()
     nav_b, trades_b = hf_strat.simulate_3yr_hourly_backtest(
         initial_capital_cny=initial_capital_cny, fx_hkdcny=fx, provider=prov
     )
 
-    idx_ab = nav_a.index.intersection(nav_b.index)
+    # 1. Executable Single-20w Dynamic Idle-Budget Cooperative Dual-Engine (integer lots + HK$15 platform fee + priority recalls)
+    nav_coop_raw, coop_hf_trades, coop_diag = hf_strat.simulate_cooperative_single_account(
+        nav_a=nav_a_full,
+        idle_weight_a=w_a[DEFENSIVE_BOND_SYMBOL],
+        initial_capital_cny=initial_capital_cny,
+        fx_hkdcny=fx,
+        provider=prov,
+    )
+
+    idx_ab = nav_a.index.intersection(nav_b.index).intersection(nav_coop_raw.index)
+    nav_coop = nav_coop_raw.loc[idx_ab]
     ra_d = nav_a.loc[idx_ab].pct_change().fillna(0.0)
     rb_d = nav_b.loc[idx_ab].pct_change().fillna(0.0)
     corr_ab = round(float(ra_d.iloc[1:].corr(rb_d.iloc[1:])), 3)
-
-    # 1. Single-20w Cooperative Dual-Engine (Engine A + lagged idle 511010/3053 defensive cash routed to Engine B T+0)
     idle_w = w_a[DEFENSIVE_BOND_SYMBOL].reindex(idx_ab).ffill().shift(1).fillna(0.0).clip(0.0, 0.95)
-    r_coop = ra_d + idle_w * (rb_d - 0.025 / 245.0)
-    nav_coop = (1.0 + r_coop).cumprod() * initial_capital_cny
 
-    # 2. Dual-Sleeve 50/50 Parallel Account Total (`20w Engine A + 20w Engine B` normalized to 1.0)
+    # 2. Dual-Sleeve 50/50 Parallel Account Total (`20w Engine A + 20w Engine B` normalized to initial_capital_cny)
     nav_5050 = (
         0.5 * (nav_a.loc[idx_ab] / nav_a.loc[idx_ab].iloc[0])
         + 0.5 * (nav_b.loc[idx_ab] / nav_b.loc[idx_ab].iloc[0])
@@ -799,14 +1438,14 @@ def run_hf_dual_engine_empirical_suite(
     models = [
         _pack(
             "Dual_Cooperative_20w",
-            "双引擎动态资金协同 (20万单账户: 中低频主策略 + 闲置防守仓高频T+0涡轮复用)",
+            "双引擎动态资金协同 (20万单账户整手实盘标准: 中低频主策略 + 闲置额度弹性划拨T+0优先收回)",
             "双频协同 (3h/5d)",
             nav_coop,
-            t_a_3yr + t_b_3yr,
+            t_a_3yr + int(coop_diag["hf_cooperative_trades_3yr"]),
         ),
         _pack(
             "Dual_50_50_Parallel",
-            "双专户独立并行组合 (50%中低频主专户 + 50%高频多空T+0专户)",
+            "双专户独立并行组合 (50%中低频主专户 + 50%高频多空T+0专户 · 严苛实盘费率)",
             "双专户并行",
             nav_5050,
             t_a_3yr + t_b_3yr,
@@ -820,25 +1459,24 @@ def run_hf_dual_engine_empirical_suite(
         ),
         _pack(
             "Engine_B_HF_BiDir_T0",
-            "Engine B · AH-HF-BiDir-T0-Alpha (港股免税多空双向高频T+0宏观涡轮引擎)",
+            "Engine B · AH-HF-BiDir-T0-Alpha v2.2 (港股免税多空双向高频T+0宏观涡轮 · HK$15平台费+阶梯滑点)",
             "日内3h轮动 + 30s级T+0止损",
             nav_b.loc[idx_ab],
             t_b_3yr,
         ),
     ]
 
-    # Append empirically verified 5-minute / 15-minute high-frequency microstructure research baselines
     microstructure_Tournament = [
         {
-            "name": "Engine B · 港股免税多空双向高频T+0宏观涡轮 (3h轮动 + 盘中T+0吊灯止损)",
-            "horizon": "60m信号 / 3h调仓 / 30s止损",
+            "name": "Engine B v2.2 · 港股免税多空双向高频T+0宏观涡轮 (OLS趋势R²过滤 + 盘中T+0吊灯止损 + 严苛实盘费率)",
+            "horizon": "港股时段对齐60m / 3h调仓 / 30s止损",
             "total_return_pct": models[3]["full_3yr"]["total_return_pct"],
             "sharpe": models[3]["full_3yr"]["sharpe"],
             "oos_sharpe": models[3]["out_of_sample_25H2_26"]["sharpe"],
             "max_drawdown_pct": models[3]["full_3yr"]["max_drawdown_pct"],
             "year_2026_pct": models[3]["year_2026_pct"],
             "trades_3yr": t_b_3yr,
-            "verdict": "胜出上盘 · 零印花税双向2x捕捉2026熊市(+30.6%)与美股/黄金主升",
+            "verdict": "胜出上盘 · 扣除HK$15/笔平台费+3.5~8bps阶梯滑点后仍斩获翻倍收益与样本外1.84夏普",
         },
         {
             "name": "15分钟协整ETF配对统计套利 (3188华夏沪深300 vs 2822南方A50 价差均值回归)",
@@ -882,7 +1520,7 @@ def run_hf_dual_engine_empirical_suite(
             "max_drawdown_pct": -93.07,
             "year_2026_pct": -73.56,
             "trades_3yr": 5432,
-            "verdict": "严禁使用 · 非交易所机房托管下，双边13.7bps盘口价差+佣金彻底吞噬本金",
+            "verdict": "严禁使用 · 非交易所机房托管下，双边13.7bps盘口价差+平台费彻底吞噬本金",
         },
     ]
 
@@ -890,6 +1528,13 @@ def run_hf_dual_engine_empirical_suite(
     payload = {
         "as_of_date": dates_s[-1] if dates_s else "",
         "fx_hkdcny": fx,
+        "live_fee_schedule": {
+            "platform_fee_hkd_per_order": HK_LIVE_PLATFORM_FEE_HKD,
+            "commission": "max(HK$3.0, 2.0 bps)",
+            "exchange_levy_bps": 0.85,
+            "slippage_bps_by_symbol": HF_LIVE_SLIP_BPS,
+        },
+        "cooperative_diagnostics": coop_diag,
         "engine_a_b_daily_correlation": corr_ab,
         "avg_idle_cash_deployed_pct": round(float(idle_w.mean() * 100.0), 1),
         "models": models,

@@ -373,6 +373,8 @@ class FeishuNotifier:
             title=f"模拟盘成交通知 · {len(batch)}笔订单已撮合",
             markdown_body=body,
             level="FILL",
+            dedup_key=f"fill_{'_'.join(sorted(sent_ids))}",
+            cooldown_seconds=60,
         )
         if res.get("ok") or res.get("skipped"):
             with FileLock(self._lock_path):

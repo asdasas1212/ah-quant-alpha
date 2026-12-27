@@ -2,12 +2,13 @@
 Institutional A+H Core Universe & Exchange Microstructure Definitions.
 
 Covers 22 high-liquidity, survivorship-bias-free flagship ETFs and mega-cap
-index leaders across Shanghai (SH), Shenzhen (SZ), and Hong Kong (HKEx).
+index leaders across Shanghai (SH), Shenzhen (SZ), and Hong Kong (HKEx),
+plus 7 disjoint HKEx 0%-Stamp-Duty T+0 Bi-Directional Macro-Tech ETFs.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, asdict
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 
 @dataclass(frozen=True)
@@ -59,7 +60,7 @@ ASSET_BY_SYMBOL: Dict[str, AssetSpec] = {a.symbol: a for a in UNIVERSE}
 ASSET_BY_CODE: Dict[str, AssetSpec] = {a.code: a for a in UNIVERSE}
 DEFENSIVE_BOND_SYMBOL = "511010.SH"
 
-# Disjoint HKEx 0%-Stamp-Duty T+0 Bi-Directional High-Frequency ETF Universe (Engine B: AH-HF-BiDir-T0-Alpha)
+# Disjoint HKEx 0%-Stamp-Duty T+0 Bi-Directional High-Frequency ETF Universe (Engine B: AH-HF-BiDir-T0-Alpha v2.2)
 # Kept separate from `UNIVERSE` so Engine A (22 core swing assets) remains 100% untouched & zero-collision.
 HF_T0_UNIVERSE: List[AssetSpec] = [
     AssetSpec("hk07226", "7226.HK", "南方两倍看多恒科", "HK", "HKD", "ETF", "HK_TECH", 100, False, None),
@@ -73,30 +74,126 @@ HF_T0_UNIVERSE: List[AssetSpec] = [
 HF_ASSET_BY_SYMBOL: Dict[str, AssetSpec] = {a.symbol: a for a in HF_T0_UNIVERSE}
 EXTENDED_ASSET_BY_SYMBOL: Dict[str, AssetSpec] = {**ASSET_BY_SYMBOL, **HF_ASSET_BY_SYMBOL}
 
+# Empirically calibrated HKEx L1 spread + market-impact slippage tiers (bps) from 2024-2026 5m turnover:
+# - Tier-1 Mega-Liquidity (270M ~ 1,024M HKD/day): 7226.HK, 7552.HK, 7200.HK, 7500.HK -> 3.5 ~ 4.0 bps
+# - Tier-2 Moderate/Thin-Liquidity (3.6M ~ 21.2M HKD/day): 7299.HK, 7568.HK, 7266.HK -> 7.0 ~ 8.0 bps
+HF_LIVE_SLIP_BPS: Dict[str, float] = {
+    "7226.HK": 3.5,
+    "7552.HK": 3.5,
+    "7200.HK": 4.0,
+    "7500.HK": 4.0,
+    "7299.HK": 7.0,
+    "7568.HK": 7.0,
+    "7266.HK": 8.0,
+}
+HK_LIVE_PLATFORM_FEE_HKD: float = 15.0
+
 
 @dataclass(frozen=True)
 class FeeBreakdown:
-    commission: float      # In asset native currency
-    stamp_duty: float      # In asset native currency
-    exchange_levy: float   # Transfer fee (CN) or SFC/FRC/HKEx levy (HK)
-    slippage_cost: float   # Estimated market impact / spread cost
-    total_fee: float       # commission + stamp_duty + exchange_levy (cash fee deducted)
-    effective_price: float # Fill price after slippage
+    commission: float          # Brokerage commission in asset native currency
+    stamp_duty: float          # Government stamp duty in asset native currency
+    exchange_levy: float       # Transfer fee (CN) or CCASS/SFC/AFRC/HKEx statutory fees (HK)
+    slippage_cost: float       # Estimated market impact / spread cost
+    total_fee: float           # commission + platform_fee + stamp_duty + exchange_levy (cash fee deducted)
+    effective_price: float     # Fill price after slippage
+    platform_fee: float = 0.0  # Fixed per-order live broker platform usage fee (e.g. LongPort HK$15.00/order)
 
 
-def compute_execution_fees(spec: AssetSpec, side: str, raw_price: float, quantity: int) -> FeeBreakdown:
+def compute_hk_live_fee_hkd(
+    asset_type: str,
+    side: str,
+    notional_hkd: float,
+    hk_platform_fee: float = HK_LIVE_PLATFORM_FEE_HKD,
+) -> FeeBreakdown:
+    """
+    Compute exact Hong Kong (HKEx / LongPort Live) explicit brokerage & statutory fees on a given HKD notional
+    without double-counting slippage:
+    - Platform fee: fixed HK$15.00 per order (configurable via `hk_platform_fee`)
+    - HK ETF: 2.0 bps commission (min HK$3.00), HK$0 stamp duty, 0.85 bps HKEx/SFC/AFRC levies +
+              0.20 bps HKSCC CCASS settlement fee (min HK$2.00, max HK$100.00)
+    - HK STOCK: 3.0 bps commission (min HK$3.00) + HK$15.00 platform fee, 10 bps BOTH-SIDE stamp duty
+                rounded UP to nearest HK$1.00, 0.85 bps HKEx/SFC/AFRC levies + CCASS settlement fee
+    """
+    notional = max(0.0, float(notional_hkd))
+    if notional <= 0.0:
+        return FeeBreakdown(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+    atype_u = str(asset_type).upper()
+    plat_fee = max(0.0, float(hk_platform_fee))
+    ccass_fee = min(100.0, max(2.00, notional * 0.00002))
+    statutory_levy = notional * 0.000085
+    exchange_levy = ccass_fee + statutory_levy
+
+    if atype_u == "ETF":
+        commission = max(3.00, notional * 0.0002)
+        stamp_duty = 0.0
+    else:
+        commission = max(3.00, notional * 0.0003)
+        stamp_duty = math_ceil_hkd(notional * 0.0010)
+
+    total_fee = round(commission + plat_fee + stamp_duty + exchange_levy, 2)
+    return FeeBreakdown(
+        commission=round(commission, 2),
+        stamp_duty=round(stamp_duty, 2),
+        exchange_levy=round(exchange_levy, 2),
+        slippage_cost=0.0,
+        total_fee=total_fee,
+        effective_price=0.0,
+        platform_fee=round(plat_fee, 2),
+    )
+
+
+def is_economical_hk_order(
+    notional_hkd: float,
+    total_fee_hkd: float,
+    min_notional_hkd: float = 5000.0,
+    max_fee_ratio: float = 0.0050,
+) -> bool:
+    """
+    Guard against small-lot fragmentation on HKEx where a fixed HK$15 platform fee + minimum commission/CCASS
+    (~HK$20 floor) creates punitive effective fee drag (>50 bps one-way / >100 bps round-trip).
+    """
+    notional = float(notional_hkd)
+    if notional < max(0.0, float(min_notional_hkd)) - 1e-6:
+        return False
+    if notional <= 0.0:
+        return False
+    return (float(total_fee_hkd) / notional) <= max(0.0001, float(max_fee_ratio)) + 1e-9
+
+
+def compute_execution_fees(
+    spec: AssetSpec,
+    side: str,
+    raw_price: float,
+    quantity: int,
+    hk_platform_fee_hkd: Optional[float] = None,
+    slippage_bps_override: Optional[float] = None,
+    hk_platform_fee: Optional[float] = None,
+) -> FeeBreakdown:
     """
     Exact institutional transaction cost calculator for A-shares and Hong Kong stocks.
-    - CN ETF: 1.5 bps commission (min 0.2 CNY), 0 stamp duty, 4 bps slippage
-    - CN STOCK: 1.5 bps commission (min 5.0 CNY), 5 bps SELL stamp duty (halved Aug 2023),
+    - CN ETF: 1.5 bps commission (min 0.2 CNY), 0 platform fee, 0 stamp duty, 4 bps slippage
+    - CN STOCK: 1.5 bps commission (min 5.0 CNY), 0 platform fee, 5 bps SELL stamp duty (halved Aug 2023),
                 0.1 bps CSI transfer fee, 6 bps slippage
-    - HK ETF: 2.0 bps commission (min 3.0 HKD), 0 stamp duty (HK ETF stamp-duty waiver),
-              0.85 bps HKEx/SFC fees, 5 bps slippage
-    - HK STOCK: 3.0 bps commission (min 15.0 HKD), 10 bps BOTH-SIDE stamp duty (0.10%),
-                0.85 bps HKEx/SFC/AFRC levies, 6 bps slippage
+    - HK ETF: 2.0 bps commission (min 3.0 HKD), HK$15.0 platform fee, 0 stamp duty (HK ETF stamp-duty waiver),
+              0.85 bps HKEx/SFC/AFRC levies + 0.2 bps CCASS fee (min 2.0 HKD), 5 bps slippage (or symbol-tiered)
+    - HK STOCK: 3.0 bps commission (min 3.0 HKD), HK$15.0 platform fee, 10 bps BOTH-SIDE stamp duty (0.10%,
+                rounded up to HK$1), 0.85 bps HKEx/SFC/AFRC levies + CCASS fee (min 2.0 HKD), 6 bps slippage
     """
+    if quantity <= 0 or raw_price <= 0:
+        return FeeBreakdown(0.0, 0.0, 0.0, 0.0, 0.0, max(0.0, float(raw_price)), 0.0)
+
+    eff_hk_plat = (
+        float(hk_platform_fee_hkd)
+        if hk_platform_fee_hkd is not None
+        else (float(hk_platform_fee) if hk_platform_fee is not None else HK_LIVE_PLATFORM_FEE_HKD)
+    )
+
     side_u = side.upper()
-    if spec.market == "CN":
+    if slippage_bps_override is not None:
+        slip_bps = max(0.0, float(slippage_bps_override)) * 1e-4
+    elif spec.market == "CN":
         slip_bps = 0.0004 if spec.asset_type == "ETF" else 0.0006
     else:
         slip_bps = 0.0005 if spec.asset_type == "ETF" else 0.0006
@@ -107,6 +204,7 @@ def compute_execution_fees(spec: AssetSpec, side: str, raw_price: float, quantit
     slippage_cost = abs(eff_price - raw_price) * quantity
 
     if spec.market == "CN":
+        platform_fee = 0.0
         if spec.asset_type == "ETF":
             commission = max(0.20, notional * 0.00015)
             stamp_duty = 0.0
@@ -115,17 +213,15 @@ def compute_execution_fees(spec: AssetSpec, side: str, raw_price: float, quantit
             commission = max(5.00, notional * 0.00015)
             stamp_duty = notional * 0.0005 if side_u == "SELL" else 0.0
             exchange_levy = notional * 0.00001
+        total_fee = round(commission + platform_fee + stamp_duty + exchange_levy, 2)
     else:  # HK
-        if spec.asset_type == "ETF":
-            commission = max(3.00, notional * 0.0002)
-            stamp_duty = 0.0
-            exchange_levy = notional * 0.000085
-        else:
-            commission = max(15.00, notional * 0.0003)
-            stamp_duty = math_ceil_hkd(notional * 0.0010)  # HK stamp duty rounded up to nearest HK$1!
-            exchange_levy = notional * 0.000085
+        hk_fee = compute_hk_live_fee_hkd(spec.asset_type, side_u, notional, hk_platform_fee=eff_hk_plat)
+        commission = hk_fee.commission
+        platform_fee = hk_fee.platform_fee
+        stamp_duty = hk_fee.stamp_duty
+        exchange_levy = hk_fee.exchange_levy
+        total_fee = hk_fee.total_fee
 
-    total_fee = round(commission + stamp_duty + exchange_levy, 2)
     return FeeBreakdown(
         commission=round(commission, 2),
         stamp_duty=round(stamp_duty, 2),
@@ -133,6 +229,7 @@ def compute_execution_fees(spec: AssetSpec, side: str, raw_price: float, quantit
         slippage_cost=round(slippage_cost, 2),
         total_fee=total_fee,
         effective_price=eff_price,
+        platform_fee=round(platform_fee, 2),
     )
 
 

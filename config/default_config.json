@@ -5,6 +5,10 @@
   "longport_budget_cny": 200000.0,
   "enable_hf_t0_engine": true,
   "longport_hf_budget_cny": 200000.0,
+  "enable_dynamic_idle_sharing": false,
+  "shared_total_budget_cny": 200000.0,
+  "shared_idle_reserve_ratio": 0.05,
+  "min_hf_shared_budget_cny": 25000.0,
   "dashboard_host": "127.0.0.1",
   "dashboard_port": 8688,
   "poll_interval_seconds": 30,
@@ -32,6 +36,10 @@
   "longport": {
     "env": "paper",
     "http_url": "https://openapi.longportapp.com",
-    "note": "Set LONGPORT_APP_KEY, LONGPORT_APP_SECRET, LONGPORT_ACCESS_TOKEN in .env"
+    "hk_platform_fee_hkd": 15.0,
+    "min_order_notional_hkd": 5000.0,
+    "max_order_fee_ratio": 0.005,
+    "external_cash_adjustment_hkd": 0.0,
+    "note": "Default locked to paper. Live requires BOTH env='live' AND AH_LIVE_TRADING_ARMED=YES_I_CONFIRM_LIVE"
   }
 }
