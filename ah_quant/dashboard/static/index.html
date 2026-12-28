@@ -519,17 +519,21 @@
     <section id="view-desk" class="view-pane active">
       <div class="context-bar">
         <div class="seg-control">
-          <button id="seg-dual" class="seg-option" onclick="selectAccount('dual_combined')">
+          <button id="seg-coop" class="seg-option active" onclick="selectAccount('longport_coop_paper')">
             <span class="led open"></span>
-            <span>双引擎联合总账 (A+B)</span>
+            <span>长桥 · 单20万正交协同</span>
           </button>
-          <button id="seg-lp" class="seg-option active" onclick="selectAccount('longport_paper')">
+          <button id="seg-lp" class="seg-option" onclick="selectAccount('longport_paper')">
             <span class="led open"></span>
             <span>长桥 · 中低频主引擎 (A)</span>
           </button>
           <button id="seg-lphf" class="seg-option" onclick="selectAccount('longport_hf_paper')">
             <span class="led open"></span>
             <span>长桥 · 高频多空T+0 (B)</span>
+          </button>
+          <button id="seg-dual" class="seg-option" onclick="selectAccount('dual_combined')">
+            <span class="led open"></span>
+            <span>双专户总账 (A+B 40万)</span>
           </button>
           <button id="seg-hfwf" class="seg-option" onclick="selectAccount('hf_walkforward_90d')">
             <span>高频T+0近90日走步</span>
@@ -538,7 +542,7 @@
             <span>中低频近90日走步</span>
           </button>
           <button id="seg-live" class="seg-option" onclick="selectAccount('live_paper')">
-            <span>本地20万基准</span>
+            <span>本地20万A+H</span>
           </button>
         </div>
         <div class="context-meta">
@@ -994,7 +998,7 @@
 
   <script>
     /* ==================== STATE & UTILITIES ==================== */
-    let currentAccount = 'longport_paper';
+    let currentAccount = 'longport_coop_paper';
     let currentView = 'desk';
     let navRangeDays = 0;
     let klineBars = 120;
@@ -1150,6 +1154,7 @@
     function selectAccount(accId) {
       currentAccount = accId;
       const mapIds = {
+        longport_coop_paper: 'seg-coop',
         dual_combined: 'seg-dual',
         longport_paper: 'seg-lp',
         longport_hf_paper: 'seg-lphf',
@@ -1242,13 +1247,17 @@
       updateSessionCountdown();
 
       const isHfView = currentAccount === 'longport_hf_paper' || currentAccount === 'hf_walkforward_90d';
-      const isDualView = currentAccount === 'dual_combined';
+      const isCoopView = currentAccount === 'longport_coop_paper';
+      const isDualView = currentAccount === 'dual_combined' || isCoopView;
       const hb = data.heartbeat || {};
-      const regime = isDualView
-        ? `${hb.market_regime || 'STRUCTURAL_ROTATION'} + ${hb.hf_market_regime || 'HF_GLOBAL_BULL_TURBO'}`
-        : (isHfView ? (hb.hf_market_regime || 'HF_GLOBAL_BULL_TURBO') : (hb.market_regime || 'STRUCTURAL_ROTATION'));
+      const coopQuotaTxt = hb.coop_hf_quota_cny ? ` (闲置正交额度 ¥${Number(hb.coop_hf_quota_cny).toLocaleString('zh-CN', {maximumFractionDigits: 0})})` : '';
+      const regime = isCoopView
+        ? `${hb.market_regime || 'STRUCTURAL_ROTATION'} ⊕ ${hb.coop_hf_market_regime || 'HF_CASH_STANDBY'}${coopQuotaTxt}`
+        : (currentAccount === 'dual_combined'
+            ? `${hb.market_regime || 'STRUCTURAL_ROTATION'} + ${hb.hf_market_regime || 'HF_GLOBAL_BULL_TURBO'}`
+            : (isHfView ? (hb.hf_market_regime || 'HF_GLOBAL_BULL_TURBO') : (hb.market_regime || 'STRUCTURAL_ROTATION')));
       document.getElementById('tag-regime').textContent = 'REGIME · ' + regime;
-      const isOfficialLp = ['dual_combined', 'longport_paper', 'longport_hf_paper'].includes(currentAccount);
+      const isOfficialLp = ['longport_coop_paper', 'dual_combined', 'longport_paper', 'longport_hf_paper'].includes(currentAccount);
       document.getElementById('tag-broker-channel').textContent =
         isOfficialLp
           ? 'CHANNEL · lb_papertrading (OFFICIAL)'
@@ -1365,8 +1374,10 @@
 
       const isHfAcc = currentAccount === 'longport_hf_paper' || currentAccount === 'hf_walkforward_90d';
       const allocCaption = isHfAcc
-        ? '4大正交宏观轴互斥 · 目标波动率 24%'
-        : (currentAccount === 'dual_combined' ? 'A+B 双专户零碰撞隔离 · 协同风控' : '单赛道上限 ≤ 2 只 · 目标波动率 18%');
+        ? '4大正交宏观轴互斥 · 目标波动率 22.5%'
+        : (currentAccount === 'longport_coop_paper'
+            ? '单20万共享荷包 · 闲钱贝塔正交划拨 + T+0优先收回'
+            : (currentAccount === 'dual_combined' ? 'A+B 双20万专户独立并行 (合计40万)' : '单赛道上限 ≤ 2 只 · 目标波动率 18%'));
 
       box.innerHTML = `
         <div class="donut-row">
@@ -2014,14 +2025,18 @@
 
     /* ==================== VIEW 3: SCREENER ==================== */
     async function loadScreener() {
-      const hfSigAcc = currentAccount === 'hf_walkforward_90d' ? 'hf_walkforward_90d' : 'longport_hf_paper';
+      const hfSigAcc = currentAccount === 'hf_walkforward_90d'
+        ? 'hf_walkforward_90d'
+        : (currentAccount === 'longport_coop_paper' ? 'longport_coop_paper' : 'longport_hf_paper');
       fetch('/api/hf_signals?account_id=' + encodeURIComponent(hfSigAcc)).then(r => r.json()).then(hfPlan => {
         document.getElementById('hf-screener-subtitle').textContent =
           `最新小时级信号截面: ${hfPlan.signal_bar_time} · 高频涡轮状态机 ${hfPlan.market_regime} · 激活宏观轴 ${(hfPlan.active_axes || []).join(', ') || 'CASH_STANDBY'} (0% 港股印花税 · T+0 随时进出)`;
         document.getElementById('tbody-hf-signals').innerHTML = (hfPlan.rankings || []).map((r, idx) => {
           const stChip = r.selected
             ? `<span class="chip chip-gold">涡轮持仓 ${Number(r.target_weight_pct).toFixed(1)}%</span>`
-            : (r.qualified ? `<span class="chip chip-neutral">信号达标</span>` : `<span class="ink2">空仓观望</span>`);
+            : (r.excluded_by_coop
+                ? `<span class="ink2">正交规避(防叠仓)</span>`
+                : (r.qualified ? `<span class="chip chip-neutral">信号达标</span>` : `<span class="ink2">空仓观望</span>`));
           const dirChip = r.direction === 'BEAR_2X'
             ? `<span class="chip chip-down">${escHtml(r.axis)} · 反向做空2x</span>`
             : `<span class="chip chip-up">${escHtml(r.axis)} · 顺势做多2x</span>`;
@@ -2045,7 +2060,7 @@
         }).join('');
       }).catch(() => {});
 
-      const engASigAcc = ['longport_paper', 'walkforward_90d', 'live_paper'].includes(currentAccount) ? currentAccount : 'live_paper';
+      const engASigAcc = ['longport_coop_paper', 'longport_paper', 'walkforward_90d', 'live_paper'].includes(currentAccount) ? currentAccount : 'live_paper';
       const res = await fetch('/api/signals?account_id=' + encodeURIComponent(engASigAcc));
       const plan = await res.json();
       const snap = plan.factor_snapshot;

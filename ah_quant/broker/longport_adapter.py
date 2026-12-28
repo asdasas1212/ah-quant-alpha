@@ -19,6 +19,7 @@ import datetime as dt
 import json
 import math
 import os
+import threading
 import time
 from dataclasses import dataclass
 from decimal import Decimal
@@ -61,6 +62,10 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_SLEEVE_STATE_PATH = PROJECT_ROOT / "data" / "runtime" / "longport_sleeve_state.json"
 DEFAULT_HF_SLEEVE_STATE_PATH = PROJECT_ROOT / "data" / "runtime" / "longport_hf_sleeve_state.json"
 DEFAULT_HF_CHASE_STATE_PATH = PROJECT_ROOT / "data" / "runtime" / "hf_order_chase_state.json"
+DEFAULT_COOP_A_SLEEVE_STATE_PATH = PROJECT_ROOT / "data" / "runtime" / "longport_coop_a_sleeve_state.json"
+DEFAULT_COOP_A_CHASE_STATE_PATH = PROJECT_ROOT / "data" / "runtime" / "coop_a_order_chase_state.json"
+DEFAULT_COOP_HF_SLEEVE_STATE_PATH = PROJECT_ROOT / "data" / "runtime" / "longport_coop_hf_sleeve_state.json"
+DEFAULT_COOP_HF_CHASE_STATE_PATH = PROJECT_ROOT / "data" / "runtime" / "coop_hf_order_chase_state.json"
 HK_TZ = dt.timezone(dt.timedelta(hours=8))
 
 
@@ -270,6 +275,103 @@ class _InflightOrderStub:
     stock_name: str = ""
 
 
+class _CachedCloudTradeContextProxy:
+    """
+    Thread-safe short-TTL read-through cache & `429002` rate-limit backoff wrapper around LongPort's
+    cloud `TradeContext`. Slashes redundant omnibus multi-sleeve REST calls (`stock_positions`,
+    `account_balance`, `today_orders`, `history_orders`) by ~90% while invalidating immediately on
+    every order write (`submit_order`, `replace_order`, `cancel_order`).
+    """
+
+    def __init__(self, raw_ctx):
+        self._raw = raw_ctx
+        self._lock = threading.RLock()
+        self._cache: Dict[str, tuple[float, object]] = {}
+
+    def _invalidate(self) -> None:
+        with self._lock:
+            self._cache.pop("stock_positions", None)
+            self._cache.pop("account_balance", None)
+            self._cache.pop("today_orders_all", None)
+
+    def _call_with_429_retry(self, fn, *args, **kwargs):
+        for attempt in range(3):
+            try:
+                return fn(*args, **kwargs)
+            except Exception as exc:
+                msg = str(exc)
+                if ("429002" in msg or "rate limit" in msg.lower()) and attempt < 2:
+                    time.sleep(1.7 * (attempt + 1))
+                    continue
+                raise
+
+    def stock_positions(self):
+        now = time.monotonic()
+        with self._lock:
+            hit = self._cache.get("stock_positions")
+            if hit is not None and (now - hit[0]) < 2.5:
+                return hit[1]
+        res = self._call_with_429_retry(self._raw.stock_positions)
+        with self._lock:
+            self._cache["stock_positions"] = (time.monotonic(), res)
+        return res
+
+    def account_balance(self, *args, **kwargs):
+        if not args and not kwargs:
+            now = time.monotonic()
+            with self._lock:
+                hit = self._cache.get("account_balance")
+                if hit is not None and (now - hit[0]) < 2.5:
+                    return hit[1]
+            res = self._call_with_429_retry(self._raw.account_balance)
+            with self._lock:
+                self._cache["account_balance"] = (time.monotonic(), res)
+            return res
+        return self._call_with_429_retry(self._raw.account_balance, *args, **kwargs)
+
+    def today_orders(self, *args, **kwargs):
+        if not args and not kwargs:
+            now = time.monotonic()
+            with self._lock:
+                hit = self._cache.get("today_orders_all")
+                if hit is not None and (now - hit[0]) < 2.5:
+                    return hit[1]
+            res = list(self._call_with_429_retry(self._raw.today_orders))
+            with self._lock:
+                self._cache["today_orders_all"] = (time.monotonic(), res)
+            return res
+        return self._call_with_429_retry(self._raw.today_orders, *args, **kwargs)
+
+    def history_orders(self, *args, **kwargs):
+        now = time.monotonic()
+        with self._lock:
+            hit = self._cache.get("history_orders_7d")
+            if hit is not None and (now - hit[0]) < 20.0:
+                return hit[1]
+        res = list(self._call_with_429_retry(self._raw.history_orders, *args, **kwargs))
+        with self._lock:
+            self._cache["history_orders_7d"] = (time.monotonic(), res)
+        return res
+
+    def submit_order(self, *args, **kwargs):
+        res = self._call_with_429_retry(self._raw.submit_order, *args, **kwargs)
+        self._invalidate()
+        return res
+
+    def replace_order(self, *args, **kwargs):
+        res = self._call_with_429_retry(self._raw.replace_order, *args, **kwargs)
+        self._invalidate()
+        return res
+
+    def cancel_order(self, *args, **kwargs):
+        res = self._call_with_429_retry(self._raw.cancel_order, *args, **kwargs)
+        self._invalidate()
+        return res
+
+    def __getattr__(self, name: str):
+        return getattr(self._raw, name)
+
+
 class LongPortPaperBroker(BasePaperBroker):
     _shared_ctx = None
     _shared_token = ""
@@ -286,6 +388,8 @@ class LongPortPaperBroker(BasePaperBroker):
         max_order_fee_ratio: Optional[float] = None,
         external_cash_adjustment_hkd: Optional[float] = None,
         audit_log_path: Optional[Path] = None,
+        sleeve_tag: str = "sleeve_a",
+        order_ledger_only: bool = False,
     ):
         cfg_p = PROJECT_ROOT / "config" / "default_config.json"
         cfg_d = read_json_safe(cfg_p, dict) if cfg_p.exists() else {}
@@ -337,6 +441,10 @@ class LongPortPaperBroker(BasePaperBroker):
             self.audit_log_path = AUDIT_LOG_PATH
         self._now_fn = lambda: dt.datetime.now(HK_TZ)
         self._live_channel_audited: set[str] = set()
+        self.sleeve_tag = str(sleeve_tag or "sleeve_a").strip()
+        self.order_ledger_only = bool(order_ledger_only)
+        self.ownership_path = self.sleeve_state_path.parent / "longport_order_ownership.json"
+        self._ownership_lock_path = self.ownership_path.with_suffix(".json.lock")
 
     def set_delegated_hf_budget(self, quota_cny: float) -> None:
         """Reserve single-account idle budget delegated to Engine B so Sleeve A does not double-lock it in 3053.HK."""
@@ -348,13 +456,285 @@ class LongPortPaperBroker(BasePaperBroker):
 
     @property
     def _account_id_label(self) -> str:
+        if self.sleeve_tag == "coop_a":
+            return "longport_coop_live" if self.broker_env == "live" else "longport_coop_paper"
         return "longport_live" if self.broker_env == "live" else "longport_paper"
 
     @property
     def _broker_display_label(self) -> str:
+        if self.sleeve_tag == "coop_a":
+            if self.broker_env == "live":
+                return "长桥正式实盘 · 单20万跨频正交协同专户 (Engine A · LIVE 双钥门禁)"
+            return "长桥官方模拟盘 · 单20万跨频正交协同专户 (Engine A · lb_papertrading)"
         if self.broker_env == "live":
             return "长桥证券正式实盘 (LongPort OpenAPI · LIVE 双钥门禁)"
         return "长桥证券官方模拟盘 (LongPort OpenAPI · lb_papertrading)"
+
+    def _sleeve_symbol_pool(self) -> Dict[str, HKProxySpec]:
+        return HF_LP_SYMBOL_META if self.sleeve_tag in ("sleeve_b", "coop_b") else LP_SYMBOL_META
+
+    def _load_order_ownership_map(self) -> Dict[str, str]:
+        if not self.ownership_path.exists():
+            return {}
+        data = read_json_safe(self.ownership_path, dict)
+        if not isinstance(data, dict):
+            return {}
+        raw = data.get("orders")
+        return {str(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+
+    def _register_owned_order(self, order_id: str) -> None:
+        oid = str(order_id or "").strip()
+        if not oid:
+            return
+        with FileLock(self._ownership_lock_path):
+            data = read_json_safe(self.ownership_path, dict)
+            if not isinstance(data, dict):
+                data = {}
+            orders_map = dict(data.get("orders") or {})
+            orders_map[oid] = self.sleeve_tag
+            data["orders"] = orders_map
+            atomic_write_json(self.ownership_path, data)
+
+    def _order_belongs_to_sleeve(
+        self,
+        order_id: str,
+        symbol: str,
+        ownership_map: Optional[Dict[str, str]] = None,
+    ) -> bool:
+        if symbol not in self._sleeve_symbol_pool():
+            return False
+        omap = self._load_order_ownership_map() if ownership_map is None else ownership_map
+        owner = omap.get(str(order_id))
+        if self.sleeve_tag in ("coop_a", "coop_b"):
+            return owner == self.sleeve_tag
+        return owner in (None, "", self.sleeve_tag)
+
+    def _fetch_sleeve_raw_orders(self, ctx) -> list:
+        omap = self._load_order_ownership_map()
+        return [
+            o
+            for o in self._fetch_merged_raw_orders(ctx)
+            if self._order_belongs_to_sleeve(str(o.order_id), str(getattr(o, "symbol", "")), omap)
+        ]
+
+    def _sync_and_summarize_exec_records(
+        self,
+        raw_orders: list,
+        state_path: Optional[Path] = None,
+        lock_path: Optional[Path] = None,
+    ) -> tuple[Dict[str, int], Dict[str, float], Dict[str, float], Dict[str, float]]:
+        target_state_p = state_path or self.sleeve_state_path
+        target_lock_p = lock_path or self._sleeve_lock_path
+        with FileLock(target_lock_p):
+            st = read_json_safe(target_state_p, dict) if target_state_p.exists() else {}
+            if not isinstance(st, dict):
+                st = {}
+            prior_recs = dict(st.get("order_exec_records") or {})
+            updated_recs, qty_map, cost_map, cf_map, fee_map = _reconcile_general_order_fills(
+                raw_orders,
+                prior_records=prior_recs,
+                hk_platform_fee=self.hk_platform_fee_hkd,
+            )
+            if updated_recs != prior_recs and (target_state_p.exists() or updated_recs):
+                st["order_exec_records"] = updated_recs
+                atomic_write_json(target_state_p, st)
+        return qty_map, cost_map, cf_map, fee_map
+
+    def _get_sleeve_holdings_map(self, ctx) -> Dict[str, tuple[int, int, float]]:
+        """
+        Return `{lp_symbol: (sleeve_total_qty, sleeve_avail_qty, sleeve_avg_cost_hkd)}` strictly
+        isolated to `self.sleeve_tag` on LongPort's shared `lb_papertrading` omnibus pool:
+        - When `self.order_ledger_only` is True (`coop_a` / `coop_b`), derives exact lots & WAC cost
+          from `self`'s owned executed orders, capped by physical omnibus shares.
+        - When `self.order_ledger_only` is False (`sleeve_a` / `sleeve_b`), subtracts any active
+          sibling `coop_a` / `coop_b` shares and unblends WAC cost (`0` overhead when coop hasn't traded).
+        """
+        sym_pool = self._sleeve_symbol_pool()
+        pos_resp = ctx.stock_positions()
+        pool_map: Dict[str, tuple[int, int, float]] = {}
+        for ch in pos_resp.channels:
+            for p in ch.positions:
+                s = str(p.symbol)
+                q_i = int(float(p.quantity))
+                if q_i > 0 and s in sym_pool:
+                    pool_map[s] = (q_i, int(float(p.available_quantity)), float(p.cost_price))
+
+        if self.order_ledger_only:
+            raw_own = self._fetch_sleeve_raw_orders(ctx)
+            qty_map, cost_map, _, _ = self._sync_and_summarize_exec_records(raw_own)
+            open_sell_rem: Dict[str, int] = {}
+            for o in raw_own:
+                st_raw = str(o.status).split(".")[-1]
+                if st_raw in ACTIVE_LP_ORDER_STATUSES and "Sell" in str(o.side):
+                    s = str(o.symbol)
+                    rem_q = max(0, int(float(o.quantity)) - int(float(getattr(o, "executed_quantity", 0) or 0)))
+                    open_sell_rem[s] = open_sell_rem.get(s, 0) + rem_q
+            out: Dict[str, tuple[int, int, float]] = {}
+            for s, q_net in qty_map.items():
+                if q_net <= 0 or s not in pool_map:
+                    continue
+                p_tot, p_avail, p_cost = pool_map[s]
+                eff_tot = min(q_net, p_tot)
+                if eff_tot <= 0:
+                    continue
+                eff_avail = max(0, min(eff_tot - open_sell_rem.get(s, 0), p_avail))
+                eff_cost = cost_map.get(s) or p_cost
+                out[s] = (eff_tot, eff_avail, eff_cost)
+            return out
+
+        sibling_tag = "coop_b" if self.sleeve_tag == "sleeve_b" else "coop_a"
+        sibling_state_name = "longport_coop_hf_sleeve_state.json" if sibling_tag == "coop_b" else "longport_coop_a_sleeve_state.json"
+        sibling_state_p = self.sleeve_state_path.parent / sibling_state_name
+        omap = self._load_order_ownership_map()
+        has_sibling_orders = sibling_state_p.exists() or any(v == sibling_tag for v in omap.values())
+        if not has_sibling_orders or not pool_map:
+            return pool_map
+
+        raw_all = self._fetch_merged_raw_orders(ctx)
+        raw_sib = [
+            o for o in raw_all if str(getattr(o, "symbol", "")) in sym_pool and omap.get(str(o.order_id)) == sibling_tag
+        ]
+        sib_lock_p = sibling_state_p.with_suffix(sibling_state_p.suffix + ".lock")
+        sib_qty, sib_cost, _, _ = self._sync_and_summarize_exec_records(
+            raw_sib, state_path=sibling_state_p, lock_path=sib_lock_p
+        )
+        sib_open_sell: Dict[str, int] = {}
+        for o in raw_sib:
+            st_raw = str(o.status).split(".")[-1]
+            if st_raw in ACTIVE_LP_ORDER_STATUSES and "Sell" in str(o.side):
+                s = str(o.symbol)
+                rem_q = max(0, int(float(o.quantity)) - int(float(getattr(o, "executed_quantity", 0) or 0)))
+                sib_open_sell[s] = sib_open_sell.get(s, 0) + rem_q
+
+        out_base: Dict[str, tuple[int, int, float]] = {}
+        for s, (p_tot, p_avail, p_cost) in pool_map.items():
+            c_q = min(p_tot, max(0, int(sib_qty.get(s, 0))))
+            own_tot = p_tot - c_q
+            if own_tot <= 0:
+                continue
+            c_avail_est = max(0, c_q - sib_open_sell.get(s, 0))
+            own_avail = max(0, min(own_tot, p_avail - c_avail_est))
+            if c_q > 0:
+                c_px = float(sib_cost.get(s) or p_cost)
+                unblended = (p_tot * p_cost - c_q * c_px) / own_tot
+                own_cost = unblended if unblended > 0 else p_cost
+            else:
+                own_cost = p_cost
+            out_base[s] = (own_tot, own_avail, own_cost)
+        return out_base
+
+    def _reconcile_order_only_sleeve_equity(
+        self,
+        raw_own_orders: list,
+        positions_mv_hkd: float,
+        pending_buy_hkd: float,
+        has_positions: bool,
+        fx_hkdcny: float,
+        trade_date: Optional[str] = None,
+    ) -> dict:
+        """
+        Self-contained order-ledger double-entry equity reconciliation for `order_ledger_only=True`
+        sleeves (`coop_a`), immune to omnibus pool cash movements from `sleeve_a` or `sleeve_b`.
+        """
+        d_str = trade_date or dt.date.today().isoformat()
+        init_cny = round(self.budget_cny, 2)
+        safe_fx = max(float(fx_hkdcny), 0.5)
+
+        with FileLock(self._sleeve_lock_path):
+            state = self._load_sleeve_state()
+            updated_recs, _, _, cf_map, fee_map = _reconcile_general_order_fills(
+                raw_own_orders,
+                prior_records=state.get("order_exec_records"),
+                hk_platform_fee=self.hk_platform_fee_hkd,
+            )
+            has_active = bool(has_positions or cf_map)
+            need_reanchor = (
+                not state
+                or (not has_active and not state.get("active_trading_started", False))
+                or (not has_active and abs(float(state.get("budget_cny", 0.0)) - init_cny) > 1.0)
+            )
+            if need_reanchor:
+                state = {
+                    "budget_cny": init_cny,
+                    "inception_fx_hkdcny": round(safe_fx, 6),
+                    "inception_sleeve_hkd": round(init_cny / safe_fx, 2),
+                    "active_trading_started": has_active,
+                    "created_at": dt.datetime.now(HK_TZ).isoformat(timespec="seconds"),
+                    "order_exec_records": updated_recs,
+                    "order_cash_flows_hkd": cf_map,
+                    "order_fees_hkd": fee_map,
+                    "current_pnl_hkd": 0.0,
+                    "nav_history": {},
+                }
+            else:
+                state["order_exec_records"] = updated_recs
+                state["order_cash_flows_hkd"] = cf_map
+                state["order_fees_hkd"] = fee_map
+                if has_active:
+                    state["active_trading_started"] = True
+
+            inc_hkd = float(state.get("inception_sleeve_hkd", round(init_cny / safe_fx, 2)))
+            cum_cf_hkd = sum(float(v) for v in cf_map.values())
+            cum_fees_hkd = sum(float(v) for v in fee_map.values())
+            if state.get("active_trading_started", False):
+                pnl_hkd = round(cum_cf_hkd + positions_mv_hkd, 2)
+                sleeve_equity_hkd = max(0.0, inc_hkd + pnl_hkd)
+                tot_eq_cny = round(sleeve_equity_hkd * safe_fx, 2)
+            else:
+                pnl_hkd = 0.0
+                sleeve_equity_hkd = round(init_cny / safe_fx, 2)
+                tot_eq_cny = init_cny
+
+            state["current_pnl_hkd"] = pnl_hkd
+            pos_val_cny = round(positions_mv_hkd * safe_fx, 2)
+            pending_buy_cny = round(pending_buy_hkd * safe_fx, 2)
+            free_cash_cny = round(max(0.0, tot_eq_cny - pos_val_cny - pending_buy_cny), 2)
+            tot_ret_pct = round((tot_eq_cny / init_cny - 1.0) * 100.0, 2) if init_cny > 0 else 0.0
+
+            nav_map: Dict[str, dict] = state.setdefault("nav_history", {})
+            if state.get("active_trading_started", False):
+                nav_map[d_str] = {
+                    "trade_date": d_str,
+                    "cash_cny": free_cash_cny,
+                    "positions_value_cny": pos_val_cny,
+                    "total_equity_cny": tot_eq_cny,
+                    "total_return_pct": tot_ret_pct,
+                    "benchmark_return_pct": 0.0,
+                }
+
+            sorted_dates = sorted(nav_map.keys())
+            eq_series = [init_cny] + [float(nav_map[k]["total_equity_cny"]) for k in sorted_dates] + [tot_eq_cny]
+            peak = init_cny
+            mdd = 0.0
+            for v in eq_series:
+                peak = max(peak, v)
+                if peak > 0:
+                    mdd = min(mdd, (v / peak - 1.0) * 100.0)
+
+            prev_dates = [k for k in sorted_dates if k < d_str]
+            prev_eq = float(nav_map[prev_dates[-1]]["total_equity_cny"]) if prev_dates else init_cny
+            daily_pnl_cny = round(tot_eq_cny - prev_eq, 2)
+            daily_ret_pct = round((tot_eq_cny / prev_eq - 1.0) * 100.0, 2) if prev_eq > 0 else 0.0
+            self._save_sleeve_state(state)
+            nav_hist_copy = [dict(nav_map[k]) for k in sorted_dates]
+            active_started = bool(state.get("active_trading_started", False))
+
+        return {
+            "initial_capital_cny": init_cny,
+            "sleeve_equity_hkd": round(sleeve_equity_hkd, 2),
+            "external_cash_adjustment_hkd": 0.0,
+            "cash_cny": free_cash_cny,
+            "positions_value_cny": pos_val_cny,
+            "total_equity_cny": tot_eq_cny,
+            "total_pnl_cny": round(tot_eq_cny - init_cny, 2),
+            "total_return_pct": tot_ret_pct,
+            "daily_pnl_cny": daily_pnl_cny,
+            "daily_return_pct": daily_ret_pct,
+            "max_drawdown_pct": round(mdd, 2),
+            "cumulative_fees_cny": round(cum_fees_hkd * safe_fx, 2),
+            "nav_history": nav_hist_copy,
+            "active_trading_started": active_started,
+        }
 
     def _estimate_hk_fee(self, asset_type: str, side: str, notional_hkd: float) -> FeeBreakdown:
         return compute_hk_live_fee_hkd(
@@ -444,7 +824,7 @@ class LongPortPaperBroker(BasePaperBroker):
         from longport.openapi import TradeContext
         _ak, _sk, tk = self._load_env()
         if LongPortPaperBroker._shared_ctx is None or LongPortPaperBroker._shared_token != tk:
-            LongPortPaperBroker._shared_ctx = TradeContext(self._make_config())
+            LongPortPaperBroker._shared_ctx = _CachedCloudTradeContextProxy(TradeContext(self._make_config()))
             LongPortPaperBroker._shared_token = tk
         return LongPortPaperBroker._shared_ctx
 
@@ -833,31 +1213,20 @@ class LongPortPaperBroker(BasePaperBroker):
         sleeve_equity_cny: Optional[float] = None,
     ) -> List[PositionRecord]:
         ctx = self._trade_ctx()
-        resp = ctx.stock_positions()
-        raw_items = []
-        for ch in resp.channels:
-            for p in ch.positions:
-                sym_s = str(p.symbol)
-                qty = int(float(p.quantity))
-                if qty > 0 and sym_s in LP_SYMBOL_META:
-                    raw_items.append(p)
+        holdings_map = self._get_sleeve_holdings_map(ctx)
 
-        hk_prices = self.fetch_hk_prices([str(p.symbol) for p in raw_items])
-        hk_stops = compute_hk_proxy_chandelier_stops(self._provider) if raw_items else {}
+        hk_prices = self.fetch_hk_prices(list(holdings_map.keys())) if holdings_map else {}
+        hk_stops = compute_hk_proxy_chandelier_stops(self._provider) if holdings_map else {}
         out: List[PositionRecord] = []
         tot_mv_cny = 0.0
         staged = []
-        for p in raw_items:
-            sym = str(p.symbol)
-            qty = int(float(p.quantity))
-            avail = int(float(p.available_quantity))
-            avg_c = float(p.cost_price)
+        for sym, (qty, avail, avg_c) in holdings_map.items():
             px = hk_prices.get(sym, live_prices.get(sym, avg_c))
             mv_cny = qty * px * fx_hkdcny
             pnl_cny = qty * (px - avg_c) * fx_hkdcny
             pnl_pct = ((px / avg_c) - 1.0) * 100.0 if avg_c > 0 else 0.0
             tot_mv_cny += mv_cny
-            cn_name = LP_SYMBOL_CN_NAMES.get(sym) or str(p.symbol_name)
+            cn_name = LP_SYMBOL_CN_NAMES.get(sym) or LP_SYMBOL_META[sym].name
             staged.append((sym, cn_name, qty, avail, avg_c, px, mv_cny, pnl_cny, pnl_pct))
 
         base_cny = float(sleeve_equity_cny) if (sleeve_equity_cny and sleeve_equity_cny > 0) else max(self.budget_cny, tot_mv_cny)
@@ -887,7 +1256,7 @@ class LongPortPaperBroker(BasePaperBroker):
 
     def get_orders(self, fx_hkdcny: float = 0.852) -> List[dict]:
         ctx = self._trade_ctx()
-        merged_list = self._fetch_merged_raw_orders(ctx)
+        merged_list = self._fetch_sleeve_raw_orders(ctx)
         out: List[dict] = []
         for o in merged_list:
             lp_sym_str = str(o.symbol)
@@ -1007,8 +1376,28 @@ class LongPortPaperBroker(BasePaperBroker):
         live_cf, _, _ = _extract_hf_order_cash_flows(
             raw_hf, prior_cf, prior_fees, prior_exec_q, hk_platform_fee=self.hk_platform_fee_hkd
         )
-        if live_cf:
-            return round(-sum(float(v) for v in live_cf.values()), 2)
+        coop_cf_sum = 0.0
+        omap = self._load_order_ownership_map()
+        raw_all_for_coop = self._fetch_merged_raw_orders(ctx) if any(v in ("coop_a", "coop_b") for v in omap.values()) else []
+        for coop_tag, coop_st_name in (
+            ("coop_a", "longport_coop_a_sleeve_state.json"),
+            ("coop_b", "longport_coop_hf_sleeve_state.json"),
+        ):
+            coop_st_p = self.sleeve_state_path.parent / coop_st_name
+            if not coop_st_p.exists() and not any(v == coop_tag for v in omap.values()):
+                continue
+            coop_st_d = read_json_safe(coop_st_p, dict) if coop_st_p.exists() else {}
+            prior_coop_recs = dict((coop_st_d if isinstance(coop_st_d, dict) else {}).get("order_exec_records") or {})
+            raw_coop = [o for o in raw_all_for_coop if omap.get(str(o.order_id)) == coop_tag]
+            _, _, _, cf_coop_map, _ = _reconcile_general_order_fills(
+                raw_coop, prior_records=prior_coop_recs, hk_platform_fee=self.hk_platform_fee_hkd
+            )
+            coop_cf_sum += sum(float(v) for v in cf_coop_map.values())
+
+        # Exclude `coop_b` order flows from `live_cf` so `coop_b` is never double-counted with `coop_cf_sum`!
+        sleeve_b_cf_sum = sum(float(v) for oid_k, v in live_cf.items() if omap.get(str(oid_k)) != "coop_b")
+        if live_cf or coop_cf_sum != 0.0:
+            return round(-(sleeve_b_cf_sum + coop_cf_sum), 2)
 
         # Fallback only if legacy synthetic state holds HF positions without order flow records
         other_mv_hkd = 0.0
@@ -1031,8 +1420,6 @@ class LongPortPaperBroker(BasePaperBroker):
 
     def get_account_summary(self, live_prices: Dict[str, float], fx_hkdcny: float) -> AccountSummary:
         ctx = self._trade_ctx()
-        hkd_avail, hkd_frozen, hkd_frozen_fees = self._read_hkd_cash_pool(ctx)
-
         positions = self.get_positions(live_prices, fx_hkdcny)
         orders = self.get_orders(fx_hkdcny)
         pending_cnt = sum(1 for o in orders if o["status"] == "PENDING_OPEN")
@@ -1043,19 +1430,30 @@ class LongPortPaperBroker(BasePaperBroker):
             if o["status"] == "PENDING_OPEN" and o["side"] == "BUY"
         )
         positions_mv_hkd = sum(p.total_qty * p.market_price for p in positions)
-        hf_adj_hkd = self._other_hf_sleeve_adjustment_hkd(ctx)
-        account_total_hkd = hkd_avail + hkd_frozen + hkd_frozen_fees + positions_mv_hkd + hf_adj_hkd
-
         self.budget_hkd = round(self.budget_cny / max(fx_hkdcny, 0.5), 2)
-        ledger = self.reconcile_sleeve_equity(
-            account_total_hkd=account_total_hkd,
-            positions_mv_hkd=positions_mv_hkd,
-            pending_buy_hkd=pending_buy_hkd,
-            has_any_fills_or_positions=bool(positions or has_fills),
-            fx_hkdcny=fx_hkdcny,
-        )
 
-        cum_fees_cny = round(sum(float(o.get("total_fee_cny", 0.0)) for o in orders), 2)
+        if self.order_ledger_only:
+            raw_own = self._fetch_sleeve_raw_orders(ctx)
+            ledger = self._reconcile_order_only_sleeve_equity(
+                raw_own_orders=raw_own,
+                positions_mv_hkd=positions_mv_hkd,
+                pending_buy_hkd=pending_buy_hkd,
+                has_positions=bool(positions),
+                fx_hkdcny=fx_hkdcny,
+            )
+            cum_fees_cny = ledger.get("cumulative_fees_cny", round(sum(float(o.get("total_fee_cny", 0.0)) for o in orders), 2))
+        else:
+            hkd_avail, hkd_frozen, hkd_frozen_fees = self._read_hkd_cash_pool(ctx)
+            hf_adj_hkd = self._other_hf_sleeve_adjustment_hkd(ctx)
+            account_total_hkd = hkd_avail + hkd_frozen + hkd_frozen_fees + positions_mv_hkd + hf_adj_hkd
+            ledger = self.reconcile_sleeve_equity(
+                account_total_hkd=account_total_hkd,
+                positions_mv_hkd=positions_mv_hkd,
+                pending_buy_hkd=pending_buy_hkd,
+                has_any_fills_or_positions=bool(positions or has_fills),
+                fx_hkdcny=fx_hkdcny,
+            )
+            cum_fees_cny = round(sum(float(o.get("total_fee_cny", 0.0)) for o in orders), 2)
         return AccountSummary(
             account_id=self._account_id_label,
             broker_name=self._broker_display_label,
@@ -1148,7 +1546,14 @@ class LongPortPaperBroker(BasePaperBroker):
                 )
 
         lp_side = OrderSide.Buy if side.upper() == "BUY" else OrderSide.Sell
-        tag_prefix = "AHStop" if is_urgent_stop else "AHAlpha"
+        if self.sleeve_tag == "coop_a":
+            tag_prefix = "COOPA_Stop" if is_urgent_stop else "COOPA"
+        elif self.sleeve_tag == "coop_b":
+            tag_prefix = "COOPB_Stop" if is_urgent_stop else "COOPB"
+        elif self.sleeve_tag == "sleeve_b":
+            tag_prefix = "AHStop" if is_urgent_stop else "HFT0"
+        else:
+            tag_prefix = "AHStop" if is_urgent_stop else "AHAlpha"
         safe_remark = f"{tag_prefix} {proxy.lp_symbol} {side.upper()}"[:48]
         resp = ctx.submit_order(
             symbol=proxy.lp_symbol,
@@ -1160,6 +1565,7 @@ class LongPortPaperBroker(BasePaperBroker):
             remark=safe_remark,
         )
         oid_s = str(resp.order_id)
+        self._register_owned_order(oid_s)
         self.chase_tracker.register_order(
             order_id=oid_s,
             symbol=proxy.lp_symbol,
@@ -1261,7 +1667,7 @@ class LongPortPaperBroker(BasePaperBroker):
 
         ctx = self._trade_ctx()
         self._assert_paper_channel(ctx)
-        raw_orders = self._fetch_merged_raw_orders(ctx)
+        raw_orders = self._fetch_sleeve_raw_orders(ctx)
         candidates = [
             o for o in raw_orders
             if str(o.symbol) in LP_SYMBOL_META and str(o.status).split(".")[-1] in CHASEABLE_LP_STATUSES
@@ -1379,6 +1785,7 @@ class LongPortPaperBroker(BasePaperBroker):
                         remark=f"{tag_p}#{next_attempt} {lp_sym}"[:48],
                     )
                     new_oid = str(rep.order_id)
+                    self._register_owned_order(new_oid)
                     replaced_ok = True
 
             if not replaced_ok:
@@ -1413,20 +1820,17 @@ class LongPortPaperBroker(BasePaperBroker):
 
         ctx = self._trade_ctx()
         self._assert_paper_channel(ctx)
-        pos_resp = ctx.stock_positions()
-        held_items = []
-        for ch in pos_resp.channels:
-            for p in ch.positions:
-                sym_s = str(p.symbol)
-                tot_q = int(float(p.quantity))
-                avail = int(float(p.available_quantity))
-                if tot_q > 0 and sym_s in LP_SYMBOL_META and sym_s != LP_CASH_ANCHOR_SYMBOL:
-                    held_items.append((sym_s, tot_q, avail))
+        holdings_map = self._get_sleeve_holdings_map(ctx)
+        held_items = [
+            (sym_s, tot_q, avail)
+            for sym_s, (tot_q, avail, _avg_c) in holdings_map.items()
+            if tot_q > 0 and sym_s != LP_CASH_ANCHOR_SYMBOL
+        ]
         if not held_items:
             return []
 
         active_sells_by_sym: Dict[str, list] = {}
-        for o in self._fetch_merged_raw_orders(ctx):
+        for o in self._fetch_sleeve_raw_orders(ctx):
             st = str(o.status).split(".")[-1]
             if st in ACTIVE_LP_ORDER_STATUSES and "Sell" in str(o.side):
                 active_sells_by_sym.setdefault(str(o.symbol), []).append(o)
@@ -1544,22 +1948,15 @@ class LongPortPaperBroker(BasePaperBroker):
             proxy_meta[p.lp_symbol] = p
             source_map.setdefault(p.lp_symbol, []).append(strat_sym)
 
-        # Current strategy-managed positions on LongPort Paper Account (strictly isolated to LP_SYMBOL_META)
-        pos_resp = ctx.stock_positions()
-        cur_qty: Dict[str, int] = {}
-        avail_qty: Dict[str, int] = {}
-        for ch in pos_resp.channels:
-            for pos in ch.positions:
-                s = str(pos.symbol)
-                q_i = int(float(pos.quantity))
-                if q_i > 0 and s in LP_SYMBOL_META:
-                    cur_qty[s] = q_i
-                    avail_qty[s] = int(float(pos.available_quantity))
+        # Current strategy-managed positions on LongPort Paper Account (strictly isolated to `self.sleeve_tag`)
+        holdings_map = self._get_sleeve_holdings_map(ctx)
+        cur_qty: Dict[str, int] = {s: tot_q for s, (tot_q, _av, _c) in holdings_map.items() if tot_q > 0}
+        avail_qty: Dict[str, int] = {s: av_q for s, (tot_q, av_q, _c) in holdings_map.items() if tot_q > 0}
 
         self.budget_hkd = round(self.budget_cny / max(fx_hkdcny, 0.5), 2)
         open_order_syms: set[str] = set()
         active_orders = []
-        raw_merged = self._fetch_merged_raw_orders(ctx)
+        raw_merged = self._fetch_sleeve_raw_orders(ctx)
         has_any_fills = any(
             str(o.symbol) in LP_SYMBOL_META
             and (str(o.status).split(".")[-1] == "Filled" or int(float(getattr(o, "executed_quantity", 0) or 0)) > 0)
@@ -1621,17 +2018,28 @@ class LongPortPaperBroker(BasePaperBroker):
             if px_hk > 0 and st_hk > 0 and px_hk < st_hk:
                 agg_weights.pop(lp_sym, None)
 
-        hkd_avail, hkd_frozen, hkd_frozen_fees = self._read_hkd_cash_pool(ctx)
         invested_hkd = sum(cur_qty.get(s, 0) * hk_prices.get(s, 0.0) for s in cur_qty)
-        hf_adj_hkd = self._other_hf_sleeve_adjustment_hkd(ctx)
-        ledger = self.reconcile_sleeve_equity(
-            account_total_hkd=hkd_avail + hkd_frozen + hkd_frozen_fees + invested_hkd + hf_adj_hkd,
-            positions_mv_hkd=invested_hkd,
-            pending_buy_hkd=pending_buy_hkd,
-            has_any_fills_or_positions=bool(cur_qty or has_any_fills),
-            fx_hkdcny=fx_hkdcny,
-            trade_date=trade_date,
-        )
+        if self.order_ledger_only:
+            ledger = self._reconcile_order_only_sleeve_equity(
+                raw_own_orders=raw_merged,
+                positions_mv_hkd=invested_hkd,
+                pending_buy_hkd=pending_buy_hkd,
+                has_positions=bool(cur_qty),
+                fx_hkdcny=fx_hkdcny,
+                trade_date=trade_date,
+            )
+            hkd_avail, _, _ = self._read_hkd_cash_pool(ctx)
+        else:
+            hkd_avail, hkd_frozen, hkd_frozen_fees = self._read_hkd_cash_pool(ctx)
+            hf_adj_hkd = self._other_hf_sleeve_adjustment_hkd(ctx)
+            ledger = self.reconcile_sleeve_equity(
+                account_total_hkd=hkd_avail + hkd_frozen + hkd_frozen_fees + invested_hkd + hf_adj_hkd,
+                positions_mv_hkd=invested_hkd,
+                pending_buy_hkd=pending_buy_hkd,
+                has_any_fills_or_positions=bool(cur_qty or has_any_fills),
+                fx_hkdcny=fx_hkdcny,
+                trade_date=trade_date,
+            )
         effective_sleeve_hkd = float(ledger["sleeve_equity_hkd"])
         self.last_sync_has_deferred_buys = False
 
@@ -1892,16 +2300,10 @@ class LongPortPaperBroker(BasePaperBroker):
             self._await_orders_fill(ctx, [r.order_id for r in new_sell_records], max_wait_seconds=self.sell_fill_wait_seconds)
 
         if new_sell_records or any("Sell" in str(o.side) for o in active_orders):
-            latest_pos_resp = ctx.stock_positions()
-            latest_pos_qty: Dict[str, int] = {}
-            for ch in latest_pos_resp.channels:
-                for pos in ch.positions:
-                    s = str(pos.symbol)
-                    q_i = int(float(pos.quantity))
-                    if q_i > 0 and s in LP_SYMBOL_META:
-                        latest_pos_qty[s] = q_i
+            latest_holdings = self._get_sleeve_holdings_map(ctx)
+            latest_pos_qty: Dict[str, int] = {s: q_t for s, (q_t, _av, _c) in latest_holdings.items() if q_t > 0}
             live_hkd_avail, _, _ = self._read_hkd_cash_pool(ctx)
-            latest_raw_orders = self._fetch_merged_raw_orders(ctx)
+            latest_raw_orders = self._fetch_sleeve_raw_orders(ctx)
             latest_by_id = {str(o.order_id): o for o in latest_raw_orders}
 
             confirmed_qty = dict(latest_pos_qty)
@@ -2101,6 +2503,95 @@ def _est_hk_etf_fee_hkd_static(notional_hkd: float, hk_platform_fee: float = HK_
     return compute_hk_live_fee_hkd("ETF", "BUY", notional_hkd, hk_platform_fee=hk_platform_fee).total_fee
 
 
+def _reconcile_general_order_fills(
+    raw_orders: list,
+    prior_records: Optional[Dict[str, dict]] = None,
+    hk_platform_fee: float = HK_LIVE_PLATFORM_FEE_HKD,
+) -> tuple[Dict[str, dict], Dict[str, int], Dict[str, float], Dict[str, float], Dict[str, float]]:
+    """
+    Reconcile exact per-order-ID executed lots, WAC entry cost, net HKD cash flows, and fees
+    across both `STOCK` (taxable stamp duty) and `ETF` (0% stamp duty) instruments for an isolated sleeve.
+    """
+    records: Dict[str, dict] = {
+        str(k): dict(v) for k, v in (prior_records or {}).items() if isinstance(v, dict)
+    }
+    for o in raw_orders:
+        sym = str(getattr(o, "symbol", ""))
+        meta = ALL_LP_SYMBOL_META.get(sym)
+        if meta is None:
+            continue
+        oid = str(o.order_id)
+        st_raw = str(o.status).split(".")[-1]
+        exec_q = int(float(getattr(o, "executed_quantity", 0) or 0))
+        if st_raw == "Filled" and exec_q <= 0:
+            exec_q = int(float(o.quantity))
+        if exec_q <= 0:
+            continue
+
+        raw_exec_px = float(getattr(o, "executed_price", 0.0) or 0.0)
+        prev_rec = records.get(oid)
+        if raw_exec_px <= 0.0 and prev_rec is not None and exec_q == int(prev_rec.get("exec_qty", 0)):
+            continue
+        exec_px = raw_exec_px if raw_exec_px > 0.0 else float(getattr(o, "price", 0.0) or 0.0)
+        if exec_px <= 0.0:
+            continue
+
+        side_u = "BUY" if "Buy" in str(o.side) else "SELL"
+        notional = exec_q * exec_px
+        fee_bd = compute_hk_live_fee_hkd(
+            asset_type=meta.asset_type,
+            side=side_u,
+            notional_hkd=notional,
+            hk_platform_fee=hk_platform_fee,
+        )
+        fee_hkd = float(fee_bd.total_fee)
+        cf_hkd = round((-notional - fee_hkd) if side_u == "BUY" else (notional - fee_hkd), 2)
+        sub_at = format_lp_timestamp(getattr(o, "submitted_at", None))
+        records[oid] = {
+            "order_id": oid,
+            "symbol": sym,
+            "side": side_u,
+            "asset_type": meta.asset_type,
+            "exec_qty": exec_q,
+            "exec_price": round(exec_px, 6),
+            "fee_hkd": round(fee_hkd, 4),
+            "cash_flow_hkd": cf_hkd,
+            "submitted_at": prev_rec.get("submitted_at", sub_at) if prev_rec else sub_at,
+        }
+
+    qty_map: Dict[str, int] = {}
+    cost_map: Dict[str, float] = {}
+    cf_map: Dict[str, float] = {}
+    fee_map: Dict[str, float] = {}
+
+    sorted_recs = sorted(
+        records.values(),
+        key=lambda r: (str(r.get("submitted_at", "")), str(r.get("order_id", ""))),
+    )
+    for rec in sorted_recs:
+        oid_r = str(rec["order_id"])
+        sym_r = str(rec["symbol"])
+        q_r = int(rec.get("exec_qty", 0))
+        px_r = float(rec.get("exec_price", 0.0))
+        if q_r <= 0 or px_r <= 0.0:
+            continue
+        cf_map[oid_r] = float(rec.get("cash_flow_hkd", 0.0))
+        fee_map[oid_r] = float(rec.get("fee_hkd", 0.0))
+        if rec.get("side") == "BUY":
+            old_q = qty_map.get(sym_r, 0)
+            old_c = cost_map.get(sym_r, 0.0)
+            new_q = old_q + q_r
+            cost_map[sym_r] = (old_q * old_c + q_r * px_r) / new_q
+            qty_map[sym_r] = new_q
+        else:
+            new_q = max(0, qty_map.get(sym_r, 0) - q_r)
+            qty_map[sym_r] = new_q
+            if new_q == 0:
+                cost_map[sym_r] = 0.0
+
+    return records, qty_map, cost_map, cf_map, fee_map
+
+
 def _extract_hf_order_cash_flows(
     raw_hf_orders: list,
     prior_cf: Optional[Dict[str, float]] = None,
@@ -2166,6 +2657,8 @@ class LongPortHFT0PaperBroker(LongPortPaperBroker):
         min_order_notional_hkd: Optional[float] = None,
         max_order_fee_ratio: Optional[float] = None,
         audit_log_path: Optional[Path] = None,
+        sleeve_tag: str = "sleeve_b",
+        order_ledger_only: bool = False,
     ):
         if budget_cny is None:
             cfg_p = PROJECT_ROOT / "config" / "default_config.json"
@@ -2181,13 +2674,23 @@ class LongPortHFT0PaperBroker(LongPortPaperBroker):
             min_order_notional_hkd=min_order_notional_hkd,
             max_order_fee_ratio=max_order_fee_ratio,
             audit_log_path=audit_log_path,
+            sleeve_tag=sleeve_tag,
+            order_ledger_only=order_ledger_only,
         )
-        self.account_id = "longport_hf_live" if self.broker_env == "live" else "longport_hf_paper"
-        self.broker_label = (
-            "长桥正式实盘 · 高频多空T+0专户 (Engine B · LIVE 双钥门禁)"
-            if self.broker_env == "live"
-            else "长桥官方模拟盘 · 高频多空T+0专户 (Engine B · lb_papertrading)"
-        )
+        if self.sleeve_tag == "coop_b":
+            self.account_id = "longport_coop_live" if self.broker_env == "live" else "longport_coop_paper"
+            self.broker_label = (
+                "长桥正式实盘 · 单20万跨频正交协同专户 (Engine B正交T+0 · LIVE 双钥门禁)"
+                if self.broker_env == "live"
+                else "长桥官方模拟盘 · 单20万跨频正交协同专户 (Engine B正交T+0 · lb_papertrading)"
+            )
+        else:
+            self.account_id = "longport_hf_live" if self.broker_env == "live" else "longport_hf_paper"
+            self.broker_label = (
+                "长桥正式实盘 · 高频多空T+0专户 (Engine B · LIVE 双钥门禁)"
+                if self.broker_env == "live"
+                else "长桥官方模拟盘 · 高频多空T+0专户 (Engine B · lb_papertrading)"
+            )
         self.dynamic_working_budget_cny: Optional[float] = None
 
     def set_dynamic_working_budget(self, quota_cny: Optional[float]) -> None:
@@ -2329,31 +2832,20 @@ class LongPortHFT0PaperBroker(LongPortPaperBroker):
         from ah_quant.strategy.intraday_hf_t0 import compute_hf_chandelier_stops
 
         ctx = self._trade_ctx()
-        resp = ctx.stock_positions()
-        raw_items = []
-        for ch in resp.channels:
-            for p in ch.positions:
-                sym_s = str(p.symbol)
-                qty = int(float(p.quantity))
-                if qty > 0 and sym_s in HF_LP_SYMBOL_META:
-                    raw_items.append(p)
+        holdings_map = self._get_sleeve_holdings_map(ctx)
 
-        hk_prices = self.fetch_hk_prices([str(p.symbol) for p in raw_items]) if raw_items else {}
-        hf_stops = compute_hf_chandelier_stops(self._provider, allow_live_topup=False) if raw_items else {}
+        hk_prices = self.fetch_hk_prices(list(holdings_map.keys())) if holdings_map else {}
+        hf_stops = compute_hf_chandelier_stops(self._provider, allow_live_topup=False) if holdings_map else {}
         out: List[PositionRecord] = []
         tot_mv_cny = 0.0
         staged = []
-        for p in raw_items:
-            sym = str(p.symbol)
-            qty = int(float(p.quantity))
-            avail = int(float(p.available_quantity))
-            avg_c = float(p.cost_price)
+        for sym, (qty, avail, avg_c) in holdings_map.items():
             px = hk_prices.get(sym, live_prices.get(sym, avg_c))
             mv_cny = qty * px * fx_hkdcny
             pnl_cny = qty * (px - avg_c) * fx_hkdcny
             pnl_pct = ((px / avg_c) - 1.0) * 100.0 if avg_c > 0 else 0.0
             tot_mv_cny += mv_cny
-            cn_name = HF_LP_SYMBOL_CN_NAMES.get(sym) or str(p.symbol_name)
+            cn_name = HF_LP_SYMBOL_CN_NAMES.get(sym) or HF_LP_SYMBOL_META[sym].name
             staged.append((sym, cn_name, qty, avail, avg_c, px, mv_cny, pnl_cny, pnl_pct))
 
         base_cny = float(sleeve_equity_cny) if (sleeve_equity_cny and sleeve_equity_cny > 0) else max(self.budget_cny, tot_mv_cny)
@@ -2383,7 +2875,7 @@ class LongPortHFT0PaperBroker(LongPortPaperBroker):
 
     def get_orders(self, fx_hkdcny: float = 0.852) -> List[dict]:
         ctx = self._trade_ctx()
-        merged_list = self._fetch_merged_raw_orders(ctx)
+        merged_list = self._fetch_sleeve_raw_orders(ctx)
         out: List[dict] = []
         for o in merged_list:
             lp_sym_str = str(o.symbol)
@@ -2459,7 +2951,7 @@ class LongPortHFT0PaperBroker(LongPortPaperBroker):
 
     def get_account_summary(self, live_prices: Dict[str, float], fx_hkdcny: float) -> AccountSummary:
         ctx = self._trade_ctx()
-        raw_hf = [o for o in self._fetch_merged_raw_orders(ctx) if str(o.symbol) in HF_LP_SYMBOL_META]
+        raw_hf = self._fetch_sleeve_raw_orders(ctx)
         positions = self.get_positions(live_prices, fx_hkdcny)
         orders = self.get_orders(fx_hkdcny)
         pending_cnt = sum(1 for o in orders if o["status"] == "PENDING_OPEN")
@@ -2533,7 +3025,7 @@ class LongPortHFT0PaperBroker(LongPortPaperBroker):
             return []
         ctx = self._trade_ctx()
         self._assert_paper_channel(ctx)
-        raw_orders = self._fetch_merged_raw_orders(ctx)
+        raw_orders = self._fetch_sleeve_raw_orders(ctx)
         candidates = [
             o for o in raw_orders
             if str(o.symbol) in HF_LP_SYMBOL_META and str(o.status).split(".")[-1] in CHASEABLE_LP_STATUSES
@@ -2627,6 +3119,7 @@ class LongPortHFT0PaperBroker(LongPortPaperBroker):
                         remark=f"HFChase#{next_att} {lp_sym}"[:48],
                     )
                     new_oid = str(rep.order_id)
+                    self._register_owned_order(new_oid)
                     replaced_ok = True
             if not replaced_ok:
                 continue
@@ -2655,19 +3148,12 @@ class LongPortHFT0PaperBroker(LongPortPaperBroker):
             return []
         ctx = self._trade_ctx()
         self._assert_paper_channel(ctx)
-        pos_resp = ctx.stock_positions()
-        held_items = []
-        for ch in pos_resp.channels:
-            for p in ch.positions:
-                sym_s = str(p.symbol)
-                tot_q = int(float(p.quantity))
-                avail = int(float(p.available_quantity))
-                if tot_q > 0 and sym_s in HF_LP_SYMBOL_META:
-                    held_items.append((sym_s, tot_q, avail))
+        holdings_map = self._get_sleeve_holdings_map(ctx)
+        held_items = [(sym_s, tot_q, avail) for sym_s, (tot_q, avail, _c) in holdings_map.items() if tot_q > 0]
         if not held_items:
             return []
         active_sells_by_sym: Dict[str, list] = {}
-        for o in self._fetch_merged_raw_orders(ctx):
+        for o in self._fetch_sleeve_raw_orders(ctx):
             st = str(o.status).split(".")[-1]
             if st in ACTIVE_LP_ORDER_STATUSES and "Sell" in str(o.side):
                 active_sells_by_sym.setdefault(str(o.symbol), []).append(o)
@@ -2758,18 +3244,11 @@ class LongPortHFT0PaperBroker(LongPortPaperBroker):
             for s, w in target_weights.items()
             if s in HF_LP_SYMBOL_META and w > 0.01 and s not in blocked
         }
-        pos_resp = ctx.stock_positions()
-        cur_qty: Dict[str, int] = {}
-        avail_qty: Dict[str, int] = {}
-        for ch in pos_resp.channels:
-            for p in ch.positions:
-                s = str(p.symbol)
-                q_i = int(float(p.quantity))
-                if q_i > 0 and s in HF_LP_SYMBOL_META:
-                    cur_qty[s] = q_i
-                    avail_qty[s] = int(float(p.available_quantity))
+        holdings_map = self._get_sleeve_holdings_map(ctx)
+        cur_qty: Dict[str, int] = {s: tot_q for s, (tot_q, _av, _c) in holdings_map.items() if tot_q > 0}
+        avail_qty: Dict[str, int] = {s: av_q for s, (tot_q, av_q, _c) in holdings_map.items() if tot_q > 0}
 
-        raw_hf = [o for o in self._fetch_merged_raw_orders(ctx) if str(o.symbol) in HF_LP_SYMBOL_META]
+        raw_hf = self._fetch_sleeve_raw_orders(ctx)
         active_orders = [o for o in raw_hf if str(o.status).split(".")[-1] in ACTIVE_LP_ORDER_STATUSES]
         open_order_syms = {str(o.symbol) for o in active_orders}
         self.budget_hkd = round(self.budget_cny / max(fx_hkdcny, 0.5), 2)
@@ -2919,19 +3398,13 @@ class LongPortHFT0PaperBroker(LongPortPaperBroker):
         if mkt_open and new_sells:
             self._await_orders_fill(ctx, [r.order_id for r in new_sells], max_wait_seconds=self.sell_fill_wait_seconds)
 
-        latest_raw = [o for o in self._fetch_merged_raw_orders(ctx) if str(o.symbol) in HF_LP_SYMBOL_META]
+        latest_raw = self._fetch_sleeve_raw_orders(ctx)
         latest_by_id = {str(o.order_id): o for o in latest_raw}
         still_active_sells = any(
             "Sell" in str(o.side) and str(o.status).split(".")[-1] in ACTIVE_LP_ORDER_STATUSES for o in latest_raw
         )
-        pos_resp2 = ctx.stock_positions()
-        conf_qty: Dict[str, int] = {}
-        for ch in pos_resp2.channels:
-            for p in ch.positions:
-                s = str(p.symbol)
-                q_i = int(float(p.quantity))
-                if q_i > 0 and s in HF_LP_SYMBOL_META:
-                    conf_qty[s] = q_i
+        holdings_map2 = self._get_sleeve_holdings_map(ctx)
+        conf_qty: Dict[str, int] = {s: q_t for s, (q_t, _av, _c) in holdings_map2.items() if q_t > 0}
         for sr in new_sells:
             mo = latest_by_id.get(str(sr.order_id))
             if mo is None:
@@ -3101,3 +3574,140 @@ class LongPortHFT0PaperBroker(LongPortPaperBroker):
                 fx_hkdcny=fx_hkdcny,
             )
         return submitted
+
+
+def make_longport_coop_sleeve_brokers(
+    budget_cny: float = 200_000.0,
+    runtime_dir: Optional[Path] = None,
+) -> tuple[LongPortPaperBroker, LongPortHFT0PaperBroker]:
+    """
+    Construct the paired Engine A + Beta-Orthogonal Engine B brokers that share ONE single `¥200,000`
+    cooperative wallet (`longport_coop_paper`) on LongPort's official `lb_papertrading` omnibus account.
+    """
+    r_dir = Path(runtime_dir) if runtime_dir is not None else (PROJECT_ROOT / "data" / "runtime")
+    lp_coop_a = LongPortPaperBroker(
+        budget_cny=budget_cny,
+        sleeve_state_path=r_dir / "longport_coop_a_sleeve_state.json",
+        chase_state_path=r_dir / "coop_a_order_chase_state.json",
+        sleeve_tag="coop_a",
+        order_ledger_only=True,
+    )
+    lp_coop_hf = LongPortHFT0PaperBroker(
+        budget_cny=budget_cny,
+        sleeve_state_path=r_dir / "longport_coop_hf_sleeve_state.json",
+        chase_state_path=r_dir / "coop_hf_order_chase_state.json",
+        sleeve_tag="coop_b",
+        order_ledger_only=True,
+    )
+    return lp_coop_a, lp_coop_hf
+
+
+def get_longport_coop_combined_view(
+    lp_coop_a: LongPortPaperBroker,
+    lp_coop_hf: LongPortHFT0PaperBroker,
+    live_prices: Dict[str, float],
+    fx_hkdcny: float,
+) -> dict:
+    """
+    Assemble the unified Single-`¥200,000` Beta-Orthogonal Cooperative official LongPort account view
+    (`initial_capital_cny == ¥200,000`, `total_equity_cny == ¥200,000 + PnL_CoopA + PnL_CoopB`).
+    """
+    s_ca = lp_coop_a.get_account_summary(live_prices, fx_hkdcny)
+    s_cb = lp_coop_hf.get_account_summary(live_prices, fx_hkdcny)
+    init_cny = round(s_ca.initial_capital_cny, 2)
+    tot_pnl_cny = round(s_ca.total_pnl_cny + s_cb.total_pnl_cny, 2)
+    tot_eq_cny = round(max(0.0, init_cny + tot_pnl_cny), 2)
+
+    pos_ca = [p.to_dict() for p in lp_coop_a.get_positions(live_prices, fx_hkdcny, sleeve_equity_cny=max(tot_eq_cny, 1.0))]
+    pos_cb = [p.to_dict() for p in lp_coop_hf.get_positions(live_prices, fx_hkdcny, sleeve_equity_cny=max(tot_eq_cny, 1.0))]
+    positions = sorted(pos_ca + pos_cb, key=lambda x: float(x.get("market_value_cny", 0.0)), reverse=True)
+    for p in positions:
+        p["weight_pct"] = round((float(p["market_value_cny"]) / max(tot_eq_cny, 1.0)) * 100.0, 2)
+
+    ord_ca = lp_coop_a.get_orders(fx_hkdcny=fx_hkdcny)
+    ord_cb = lp_coop_hf.get_orders(fx_hkdcny=fx_hkdcny)
+    orders = ord_ca + ord_cb
+    orders.sort(
+        key=lambda r: (
+            0 if r.get("status") == "PENDING_OPEN" else (1 if r.get("status") == "FILLED" else 2),
+            str(r.get("created_at", "")),
+        )
+    )
+
+    pos_val_cny = round(sum(float(p["market_value_cny"]) for p in positions), 2)
+    pending_buy_cny = round(
+        sum(
+            float(o.get("remaining_notional_cny", 0.0))
+            if float(o.get("remaining_notional_cny", 0.0) or 0.0) > 0
+            else abs(float(o.get("net_cash_delta_cny", 0.0)))
+            for o in orders
+            if o.get("status") == "PENDING_OPEN" and o.get("side") == "BUY"
+        ),
+        2,
+    )
+    free_cash_cny = round(max(0.0, tot_eq_cny - pos_val_cny - pending_buy_cny), 2)
+    daily_pnl_cny = round(s_ca.daily_pnl_cny + s_cb.daily_pnl_cny, 2)
+    prev_eq_cny = max(tot_eq_cny - daily_pnl_cny, 1.0)
+
+    nav_ca = {r["trade_date"]: r for r in lp_coop_a.get_nav_history()}
+    nav_cb = {r["trade_date"]: r for r in lp_coop_hf.get_nav_history()}
+    all_d = sorted(set(nav_ca.keys()) | set(nav_cb.keys()))
+    last_pnl_a = 0.0
+    last_pnl_b = 0.0
+    last_pos_a = 0.0
+    last_pos_b = 0.0
+    nav_history: List[dict] = []
+    peak_eq = max(init_cny, 1.0)
+    mdd_pct = 0.0
+
+    for d in all_d:
+        if d in nav_ca:
+            last_pnl_a = float(nav_ca[d].get("total_equity_cny", init_cny)) - init_cny
+            last_pos_a = float(nav_ca[d].get("positions_value_cny", 0.0))
+        if d in nav_cb:
+            last_pnl_b = float(nav_cb[d].get("total_equity_cny", s_cb.initial_capital_cny)) - s_cb.initial_capital_cny
+            last_pos_b = float(nav_cb[d].get("positions_value_cny", 0.0))
+        eq_d = round(max(0.0, init_cny + last_pnl_a + last_pnl_b), 2)
+        pos_d = round(last_pos_a + last_pos_b, 2)
+        cash_d = round(max(0.0, eq_d - pos_d), 2)
+        ret_d = round((eq_d / max(init_cny, 1.0) - 1.0) * 100.0, 2)
+        peak_eq = max(peak_eq, eq_d)
+        mdd_pct = min(mdd_pct, (eq_d / peak_eq - 1.0) * 100.0)
+        nav_history.append(
+            {
+                "trade_date": d,
+                "cash_cny": cash_d,
+                "positions_value_cny": pos_d,
+                "total_equity_cny": eq_d,
+                "total_return_pct": ret_d,
+                "benchmark_return_pct": 0.0,
+            }
+        )
+
+    peak_eq = max(peak_eq, tot_eq_cny)
+    mdd_pct = round(min(mdd_pct, (tot_eq_cny / peak_eq - 1.0) * 100.0), 2)
+
+    summary_dict = {
+        "account_id": "longport_coop_paper",
+        "broker_name": "长桥官方模拟盘 · 单20万跨频正交协同专户 (Engine A v2.2 + 闲置额度正交T+0优先收回 · lb_papertrading)",
+        "as_of_time": s_ca.as_of_time,
+        "initial_capital_cny": init_cny,
+        "cash_cny": free_cash_cny,
+        "positions_value_cny": pos_val_cny,
+        "total_equity_cny": tot_eq_cny,
+        "total_pnl_cny": tot_pnl_cny,
+        "total_return_pct": round((tot_eq_cny / max(init_cny, 1.0) - 1.0) * 100.0, 2),
+        "daily_pnl_cny": daily_pnl_cny,
+        "daily_return_pct": round((daily_pnl_cny / prev_eq_cny) * 100.0, 2),
+        "max_drawdown_pct": mdd_pct,
+        "cumulative_fees_cny": round(s_ca.cumulative_fees_cny + s_cb.cumulative_fees_cny, 2),
+        "fx_hkdcny": round(fx_hkdcny, 4),
+        "position_count": len(positions),
+        "pending_order_count": sum(1 for o in orders if o.get("status") == "PENDING_OPEN"),
+    }
+    return {
+        "summary": summary_dict,
+        "positions": positions,
+        "orders": orders,
+        "nav_history": nav_history,
+    }

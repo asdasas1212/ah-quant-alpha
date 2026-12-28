@@ -37,6 +37,8 @@ from ah_quant.broker.longport_adapter import (
     LongPortHFT0PaperBroker,
     LongPortPaperBroker,
     compute_hk_proxy_chandelier_stops,
+    get_longport_coop_combined_view,
+    make_longport_coop_sleeve_brokers,
 )
 from ah_quant.data.market_data import MarketDataProvider
 from ah_quant.io_guard import read_json_safe
@@ -54,6 +56,7 @@ from ah_quant.strategy.intraday_hf_t0 import (
     HF_AXIS_OF,
     HF_BEAR_SYMBOLS,
     HF_REPORT_PATH,
+    compute_cooperative_excluded_hf_symbols,
     load_hf_hourly_bars,
     run_hf_dual_engine_empirical_suite,
 )
@@ -199,7 +202,7 @@ def serve_index():
     return FileResponse(STATIC_DIR / "index.html")
 
 
-ACCOUNT_QUERY_PATTERN = "^(dual_combined|longport_paper|longport_hf_paper|hf_walkforward_90d|walkforward_90d|live_paper)$"
+ACCOUNT_QUERY_PATTERN = "^(longport_coop_paper|dual_combined|longport_paper|longport_hf_paper|hf_walkforward_90d|walkforward_90d|live_paper)$"
 
 
 def _merge_dual_nav_histories(
@@ -278,7 +281,40 @@ def api_overview(
     using_longport = False
     lp_gateway_err = ""
 
-    if account_id == "dual_combined" and lp.is_configured():
+    if account_id == "longport_coop_paper" and lp.is_configured():
+        try:
+            lp_coop_a, lp_coop_hf = make_longport_coop_sleeve_brokers()
+            coop_view = get_longport_coop_combined_view(lp_coop_a, lp_coop_hf, live_prices, fx)
+            summary_dict = coop_view["summary"]
+            positions = coop_view["positions"]
+            orders = coop_view["orders"]
+            raw_coop_nav = coop_view["nav_history"]
+            if not raw_coop_nav and not positions:
+                wf_nav = LocalPaperBroker(account_id="walkforward_90d").get_nav_history()
+                if wf_nav:
+                    is_new_inception = True
+                    nav_history = _enrich_nav_with_drawdown(wf_nav)
+                else:
+                    nav_history = []
+            else:
+                nav_history = _enrich_nav_with_drawdown(
+                    raw_coop_nav
+                    or [
+                        {
+                            "trade_date": dt.date.today().isoformat(),
+                            "cash_cny": summary_dict["cash_cny"],
+                            "positions_value_cny": summary_dict["positions_value_cny"],
+                            "total_equity_cny": summary_dict["total_equity_cny"],
+                            "total_return_pct": summary_dict["total_return_pct"],
+                            "benchmark_return_pct": 0.0,
+                        }
+                    ]
+                )
+            using_longport = True
+        except Exception as exc:
+            lp_gateway_err = str(exc)
+
+    elif account_id == "dual_combined" and lp.is_configured():
         try:
             s_a = lp.get_account_summary(live_prices, fx)
             s_b = lp_hf.get_account_summary(live_prices, fx)
@@ -327,7 +363,7 @@ def api_overview(
             combined_mdd = _compute_combined_max_drawdown_pct(tot_init, live_merged_nav, tot_eq)
             summary_dict = {
                 "account_id": "dual_combined",
-                "broker_name": "长桥官方模拟盘 · 双引擎联合总账 (Engine A 中低频 + Engine B 高频T+0)",
+                "broker_name": "长桥官方模拟盘 · 双专户并行总账 (20万中低频A + 20万高频B = 40万合计)",
                 "as_of_time": s_a.as_of_time,
                 "initial_capital_cny": tot_init,
                 "cash_cny": round(s_a.cash_cny + s_b.cash_cny, 2),
@@ -432,7 +468,7 @@ def api_overview(
         else:
             if account_id == "longport_hf_paper":
                 fallback_id = "hf_walkforward_90d"
-            elif account_id == "longport_paper":
+            elif account_id in ("longport_paper", "longport_coop_paper"):
                 fallback_id = "walkforward_90d"
             else:
                 fallback_id = account_id
@@ -488,7 +524,11 @@ def api_overview(
     risk_limits = (
         RiskLimits(max_single_weight=0.60, max_sector_weight=0.65, min_cash_reserve_ratio=0.02)
         if account_id in ("longport_hf_paper", "hf_walkforward_90d")
-        else None
+        else (
+            RiskLimits(max_single_weight=0.45, max_sector_weight=0.65, min_cash_reserve_ratio=0.02)
+            if account_id == "longport_coop_paper"
+            else None
+        )
     )
     risk_report = compute_portfolio_risk_report(
         close_df=close_df,
@@ -841,7 +881,27 @@ def _build_hf_signal_payload(account_id: str, fx: float, d_state: dict) -> dict:
     eq_cny = 200_000.0
     mdd = 0.0
     used_lp_hf = False
-    if account_id == "longport_hf_paper":
+    excluded_syms: set[str] = set()
+    if account_id == "longport_coop_paper":
+        hb_d = read_json_safe(HEARTBEAT_FILE, dict)
+        if isinstance(hb_d, dict) and hb_d.get("coop_excluded_hf_symbols") is not None:
+            excluded_syms = set(hb_d.get("coop_excluded_hf_symbols") or [])
+        lp_ca, lp_cb = make_longport_coop_sleeve_brokers()
+        if lp_cb.is_configured():
+            try:
+                hf_px = lp_cb.fetch_hk_prices(list(HF_LP_SYMBOL_META.keys()))
+                s_cb = lp_cb.get_account_summary(hf_px, fx)
+                quota_hb = float((hb_d if isinstance(hb_d, dict) else {}).get("coop_hf_quota_cny", 0.0) or 0.0)
+                eq_cny = quota_hb if quota_hb > 0 else max(0.0, s_cb.total_equity_cny * 0.45)
+                mdd = s_cb.max_drawdown_pct
+                cur_pos = {p.symbol: p.total_qty for p in lp_cb.get_positions(hf_px, fx, sleeve_equity_cny=max(eq_cny, 1.0))}
+                if not excluded_syms:
+                    plan_a_tmp = _build_engine_a_signal_payload("longport_coop_paper", fx, d_state)
+                    excluded_syms = compute_cooperative_excluded_hf_symbols(plan_a_tmp.get("target_weights") or {})
+                used_lp_hf = True
+            except Exception:
+                used_lp_hf = False
+    elif account_id == "longport_hf_paper":
         lp_hf = LongPortHFT0PaperBroker()
         if lp_hf.is_configured():
             try:
@@ -868,10 +928,11 @@ def _build_hf_signal_payload(account_id: str, fx: float, d_state: dict) -> dict:
         current_positions=cur_pos,
         portfolio_equity_cny=eq_cny,
         fx_hkdcny=fx,
-        cooldown_symbols=active_hf_cd if account_id == "longport_hf_paper" else set(),
+        cooldown_symbols=active_hf_cd if account_id in ("longport_hf_paper", "longport_coop_paper") else set(),
         current_drawdown_pct=mdd,
         provider=_provider,
         allow_live_topup=False,
+        excluded_symbols=excluded_syms or None,
     )
     payload = plan.to_dict()
     payload["engine"] = "HF_T0"
@@ -890,9 +951,9 @@ def _build_engine_a_signal_payload(account_id: str, fx: float, d_state: dict) ->
 
     strat = AHStructuralAlphaStrategy(build_strategy_config(load_app_config()))
     today_s = dt.date.today().isoformat()
-    lp = LongPortPaperBroker()
+    lp = make_longport_coop_sleeve_brokers()[0] if account_id == "longport_coop_paper" else LongPortPaperBroker()
     used_lp = False
-    if account_id == "longport_paper" and lp.is_configured():
+    if account_id in ("longport_paper", "longport_coop_paper") and lp.is_configured():
         try:
             summary = lp.get_account_summary(live_prices, fx)
             lp_pos = lp.get_positions(live_prices, fx, sleeve_equity_cny=summary.total_equity_cny)
@@ -978,13 +1039,15 @@ def api_signals(account_id: str = Query("live_paper", pattern=ACCOUNT_QUERY_PATT
     if account_id in ("longport_hf_paper", "hf_walkforward_90d"):
         return JSONResponse(_build_hf_signal_payload(account_id, fx, d_state))
 
-    if account_id == "dual_combined":
+    if account_id in ("dual_combined", "longport_coop_paper"):
         lp_cfg = LongPortPaperBroker().is_configured()
-        plan_a = _build_engine_a_signal_payload("longport_paper" if lp_cfg else "walkforward_90d", fx, d_state)
-        plan_b = _build_hf_signal_payload("longport_hf_paper" if lp_cfg else "hf_walkforward_90d", fx, d_state)
+        a_id = account_id if (account_id == "longport_coop_paper" and lp_cfg) else ("longport_paper" if lp_cfg else "walkforward_90d")
+        b_id = account_id if (account_id == "longport_coop_paper" and lp_cfg) else ("longport_hf_paper" if lp_cfg else "hf_walkforward_90d")
+        plan_a = _build_engine_a_signal_payload(a_id, fx, d_state)
+        plan_b = _build_hf_signal_payload(b_id, fx, d_state)
         combined = dict(plan_a)
-        combined["engine"] = "DUAL_COMBINED"
-        combined["account_id"] = "dual_combined"
+        combined["engine"] = "COOP_20W" if account_id == "longport_coop_paper" else "DUAL_COMBINED"
+        combined["account_id"] = account_id
         combined["hf_market_regime"] = plan_b.get("market_regime")
         combined["engine_a"] = plan_a
         combined["engine_b"] = plan_b
@@ -1073,7 +1136,7 @@ def api_force_sync():
 
 @app.get("/api/hf_signals")
 def api_hf_signals(
-    account_id: str = Query("longport_hf_paper", pattern="^(longport_hf_paper|hf_walkforward_90d)$")
+    account_id: str = Query("longport_hf_paper", pattern="^(longport_coop_paper|longport_hf_paper|hf_walkforward_90d)$")
 ):
     if not isinstance(account_id, str):
         account_id = "longport_hf_paper"
@@ -1102,7 +1165,7 @@ def api_export_tearsheet(
     ov_data = json.loads(ov_resp.body.decode("utf-8"))
     res_data = read_json_safe(REPORT_FILE, dict)
     hf_res_data = read_json_safe(HF_REPORT_PATH, dict)
-    is_hf_or_dual = account_id in ("longport_hf_paper", "hf_walkforward_90d", "dual_combined")
+    is_hf_or_dual = account_id in ("longport_coop_paper", "longport_hf_paper", "hf_walkforward_90d", "dual_combined")
     bench_comp = (
         hf_res_data.get("models", [])
         if (is_hf_or_dual and hf_res_data.get("models"))
@@ -1113,9 +1176,13 @@ def api_export_tearsheet(
         "system": "AH-Quant-Alpha Industrial Multi-Factor Desk",
         "account_id": account_id,
         "engine_mode": (
-            "DUAL_COMBINED"
-            if account_id == "dual_combined"
-            else ("HF_T0" if account_id in ("longport_hf_paper", "hf_walkforward_90d") else "STRUCTURAL_ALPHA")
+            "COOP_20W_ORTHOGONAL"
+            if account_id == "longport_coop_paper"
+            else (
+                "DUAL_COMBINED"
+                if account_id == "dual_combined"
+                else ("HF_T0" if account_id in ("longport_hf_paper", "hf_walkforward_90d") else "STRUCTURAL_ALPHA")
+            )
         ),
         "account_summary": ov_data.get("summary"),
         "pre_trade_and_portfolio_risk": ov_data.get("risk"),

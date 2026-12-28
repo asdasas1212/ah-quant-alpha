@@ -13,7 +13,13 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from ah_quant.broker.local_paper import LocalPaperBroker
-from ah_quant.broker.longport_adapter import HF_LP_SYMBOL_META, LongPortHFT0PaperBroker, LongPortPaperBroker
+from ah_quant.broker.longport_adapter import (
+    HF_LP_SYMBOL_META,
+    LongPortHFT0PaperBroker,
+    LongPortPaperBroker,
+    get_longport_coop_combined_view,
+    make_longport_coop_sleeve_brokers,
+)
 from ah_quant.data.market_data import MarketDataProvider
 from ah_quant.strategy.intraday_hf_t0 import AHIntradayMacroT0Strategy
 
@@ -88,6 +94,62 @@ def main() -> None:
     lp = LongPortPaperBroker()
     lp_hf = LongPortHFT0PaperBroker()
     if lp.is_configured():
+        print("=" * 88)
+        try:
+            lp_ca, lp_cb = make_longport_coop_sleeve_brokers()
+            coop_v = get_longport_coop_combined_view(lp_ca, lp_cb, live_prices, fx)
+            cs = coop_v["summary"]
+            c_pos = coop_v["positions"]
+            c_ord = coop_v["orders"]
+            c_pend = [o for o in c_ord if o.get("status") == "PENDING_OPEN"]
+            c_fill = [
+                o
+                for o in c_ord
+                if o.get("status") == "FILLED"
+                or (o.get("status") == "PARTIALWITHDRAWAL" and int(o.get("executed_qty", 0)) > 0)
+            ]
+            c_eq_hkd = float(cs["total_equity_cny"]) / max(fx, 0.5)
+            print(f"🏛️  [Sleeve C · 单20万跨频正交协同专户] {cs['broker_name']}")
+            print("=" * 88)
+            print(
+                f"专户总权益: ¥{cs['total_equity_cny']:,.2f} (HK${c_eq_hkd:,.2f}) | 初始本金: ¥{cs['initial_capital_cny']:,.2f} | "
+                f"累计盈亏: ¥{cs['total_pnl_cny']:+,.2f} ({cs['total_return_pct']:+.2f}%)"
+            )
+            print(
+                f"持仓市值: ¥{cs['positions_value_cny']:,.2f} | 可用现金(含闲置正交T+0预留): ¥{cs['cash_cny']:,.2f} | "
+                f"最大回撤: {cs['max_drawdown_pct']:.2f}% | 当前持仓: {len(c_pos)} 只 | 在途/待报单: {len(c_pend)} 笔"
+            )
+            if c_pos:
+                print("\n[持仓明细]")
+                print(
+                    f"  {'代码':10s} {'名称':12s} {'持仓股数':>8s} {'可卖股数':>8s} {'成本(HKD)':>10s} "
+                    f"{'现价(HKD)':>10s} {'市值(CNY)':>12s} {'权重%':>7s} {'盈亏%':>8s} {'止损(HKD)':>10s}"
+                )
+                for p in c_pos:
+                    st_v = float(p.get("stop_price", 0.0) or 0.0)
+                    stop_s = f"{st_v:10.3f}" if st_v > 0 else f"{'--':>10s}"
+                    print(
+                        f"  {p['symbol']:10s} {str(p['name'])[:12]:12s} {int(p['total_qty']):8d} {int(p['sellable_qty']):8d} "
+                        f"{float(p['avg_cost']):10.3f} {float(p['market_price']):10.3f} ¥{float(p['market_value_cny']):11,.2f} "
+                        f"{float(p['weight_pct']):6.1f}% {float(p['unrealized_pnl_pct']):+7.2f}% {stop_s}"
+                    )
+            else:
+                print("\n[持仓明细] 暂无已成交持仓")
+            if c_pend:
+                print(f"\n[长桥官方在途/预埋委托单 ({len(c_pend)} 笔)]")
+                for o in c_pend:
+                    px_d = float(o.get("ref_price") or o.get("fill_price") or 0.0)
+                    print(f"  • {o['side']:4s} {o['symbol']:8s} ({o['name']}) {int(o['qty']):6d}股 @ {px_d:.3f} HKD | {o['reason']}")
+            if c_fill:
+                print(f"\n[长桥最近已成交记录 (近 {min(6, len(c_fill))} 笔)]")
+                for o in c_fill[:6]:
+                    px_d = float(o.get("fill_price") or o.get("ref_price") or 0.0)
+                    fq = int(o.get("executed_qty") or o.get("qty") or 0)
+                    print(f"  • [{o['trade_date']}] {o['side']:4s} {o['symbol']:8s} ({o['name']}) {fq:6d}股 @ {px_d:.3f} HKD | {o['reason']}")
+        except Exception as exc_c:
+            print(f"🏛️  [Sleeve C · 单20万跨频正交协同专户] 网关暂不可达: {exc_c}")
+        print()
+
         for idx_e, (brk, label_tag) in enumerate(
             [
                 (lp, "Engine A · 中低频结构化多因子主专户"),

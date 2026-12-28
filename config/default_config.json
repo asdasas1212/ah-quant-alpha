@@ -5,6 +5,8 @@
   "longport_budget_cny": 200000.0,
   "enable_hf_t0_engine": true,
   "longport_hf_budget_cny": 200000.0,
+  "enable_coop_3rd_sleeve": true,
+  "longport_coop_budget_cny": 200000.0,
   "enable_dynamic_idle_sharing": false,
   "shared_total_budget_cny": 200000.0,
   "shared_idle_reserve_ratio": 0.05,

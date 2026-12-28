@@ -34,6 +34,7 @@ from ah_quant.broker.longport_adapter import (
     LongPortPaperBroker,
     PREOPEN_UNREPORTED_STATUSES,
     compute_hk_proxy_chandelier_stops,
+    make_longport_coop_sleeve_brokers,
     resolve_lp_instrument,
 )
 from ah_quant.data.market_data import MarketDataProvider
@@ -127,6 +128,16 @@ class PaperTradingDaemon:
             self.lp_broker = LongPortPaperBroker(lp_budget)
             self.lp_hf_broker = LongPortHFT0PaperBroker(hf_budget)
         self.lp_hf_broker._provider = self.provider
+        coop_budget = float(self.app_cfg.get("longport_coop_budget_cny", self.initial_capital))
+        self.enable_coop_3rd_sleeve = (
+            bool(self.app_cfg.get("enable_coop_3rd_sleeve", True)) if runtime_dir is None else False
+        )
+        self.lp_coop_a_broker, self.lp_coop_hf_broker = make_longport_coop_sleeve_brokers(
+            budget_cny=coop_budget,
+            runtime_dir=self.runtime_dir,
+        )
+        self.lp_coop_a_broker._provider = self.provider
+        self.lp_coop_hf_broker._provider = self.provider
         self.notifier = get_notifier()
         self.heartbeat_path = self.runtime_dir / "daemon_heartbeat.json"
         self.daemon_state_path = self.runtime_dir / "daemon_state.json"
@@ -145,6 +156,13 @@ class PaperTradingDaemon:
             "last_hf_rebalance_ts": "",
             "hf_pending_rebalance_followup": False,
             "hf_stop_cooldown": {},
+            "last_coop_a_rebalance_date": "",
+            "last_coop_a_signal_date": "",
+            "coop_a_pending_rebalance_followup": False,
+            "coop_a_stop_cooldown": {},
+            "last_coop_hf_rebalance_ts": "",
+            "coop_hf_pending_rebalance_followup": False,
+            "coop_hf_stop_cooldown": {},
         }
 
     def _load_daemon_state(self) -> dict:
@@ -792,6 +810,13 @@ class PaperTradingDaemon:
             # Propagate test-injected mocks on `self.lp_broker` so isolated unit tests never hit live cloud APIs!
             self.lp_hf_broker._trade_ctx = self.lp_broker._trade_ctx
             self.lp_hf_broker.fetch_hk_quotes = self.lp_broker.fetch_hk_quotes
+        if self.enable_coop_3rd_sleeve and not is_prod_runtime:
+            self.lp_coop_a_broker._trade_ctx = self.lp_broker._trade_ctx
+            self.lp_coop_a_broker.fetch_hk_quotes = self.lp_broker.fetch_hk_quotes
+            self.lp_coop_hf_broker._trade_ctx = self.lp_broker._trade_ctx
+            self.lp_coop_hf_broker.fetch_hk_quotes = self.lp_broker.fetch_hk_quotes
+            self.lp_coop_a_broker.sell_fill_wait_seconds = self.lp_broker.sell_fill_wait_seconds
+            self.lp_coop_hf_broker.sell_fill_wait_seconds = self.lp_hf_broker.sell_fill_wait_seconds
 
         if self.app_cfg.get("broker_mode") == "longport" and self.lp_broker.is_configured():
             try:
@@ -1177,6 +1202,276 @@ class PaperTradingDaemon:
                 hf_submitted = [{"error": str(hf_exc)}]
                 self.notifier.notify_system_alert(str(hf_exc), "长桥高频T+0专户同步异常")
 
+        # ==================== SLEEVE C: SINGLE-20W BETA-ORTHOGONAL COOPERATIVE OFFICIAL SLEEVE ====================
+        coop_submitted: list = []
+        coop_chased: list = []
+        coop_stopped: list = []
+        coop_hf_regime = "HF_DISABLED"
+        coop_quota_info: Optional[DynamicIdleQuota] = None
+        coop_excl_list: list = []
+        coop_enabled_on_lp = bool(
+            self.enable_coop_3rd_sleeve
+            and self.enable_hf_engine
+            and self.app_cfg.get("broker_mode") == "longport"
+            and self.lp_coop_a_broker.is_configured()
+            and hasattr(self.lp_broker, "_trade_ctx")
+        )
+        if coop_enabled_on_lp:
+            try:
+                ca_orders_now = self.lp_coop_a_broker.get_orders(fx_hkdcny=fx)
+                cb_orders_now = self.lp_coop_hf_broker.get_orders(fx_hkdcny=fx)
+                self.notifier.detect_and_notify_fills(ca_orders_now + cb_orders_now, "长桥模拟盘·单20万正交协同专户")
+
+                if hk_open:
+                    coop_chased.extend(self.lp_coop_a_broker.chase_stale_orders(timeout_seconds=60.0, max_attempts=3))
+                    coop_chased.extend(self.lp_coop_hf_broker.chase_stale_orders(timeout_seconds=60.0, max_attempts=3))
+                    for csr_a in self.lp_coop_a_broker.check_intraday_stops(fx_hkdcny=fx, trade_date=today_s):
+                        d_state.setdefault("coop_a_stop_cooldown", {})[csr_a.symbol] = cooldown_exp
+                        coop_stopped.append(csr_a.to_dict())
+                    coop_hf_cd_exp = (now_dt + dt.timedelta(hours=24)).isoformat(timespec="seconds")
+                    for csr_b in self.lp_coop_hf_broker.check_intraday_stops(fx_hkdcny=fx, trade_date=today_s):
+                        d_state.setdefault("coop_hf_stop_cooldown", {})[csr_b.symbol] = coop_hf_cd_exp
+                        coop_stopped.append(csr_b.to_dict())
+
+                d_state["coop_a_stop_cooldown"] = {
+                    sym: exp_dt for sym, exp_dt in (d_state.get("coop_a_stop_cooldown") or {}).items() if str(exp_dt) >= today_s
+                }
+                active_ca_cd = set(d_state["coop_a_stop_cooldown"].keys())
+                canon_ca_cd = {LP_TO_CANONICAL_SYMBOL[s] for s in active_ca_cd if s in LP_TO_CANONICAL_SYMBOL}
+
+                now_iso_c = now_dt.isoformat(timespec="seconds")
+
+                def _coop_ts_active(ts_val: object) -> bool:
+                    raw = str(ts_val or "").strip()
+                    if not raw:
+                        return False
+                    try:
+                        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                        ref = now_dt if parsed.tzinfo is None else dt.datetime.now(parsed.tzinfo)
+                        return parsed >= ref
+                    except Exception:
+                        return raw >= now_iso_c
+
+                d_state["coop_hf_stop_cooldown"] = {
+                    sym: exp_ts
+                    for sym, exp_ts in (d_state.get("coop_hf_stop_cooldown") or {}).items()
+                    if _coop_ts_active(exp_ts)
+                }
+                active_cb_cd = set(d_state["coop_hf_stop_cooldown"].keys())
+
+                ca_sum = self.lp_coop_a_broker.get_account_summary(live_prices, fx)
+                ca_pos = self.lp_coop_a_broker.get_positions(live_prices, fx, sleeve_equity_cny=ca_sum.total_equity_cny)
+                ca_canon_pos: Dict[str, int] = {}
+                ca_occ_off_cny = 0.0
+                for p_ca in ca_pos:
+                    if p_ca.symbol == LP_CASH_ANCHOR_SYMBOL:
+                        continue
+                    ca_occ_off_cny += float(p_ca.market_value_cny)
+                    c_sym = LP_TO_CANONICAL_SYMBOL.get(p_ca.symbol)
+                    if c_sym:
+                        ca_canon_pos[c_sym] = p_ca.total_qty
+
+                hk_stops_c = compute_hk_proxy_chandelier_stops(self.provider)
+                hk_px_c = self.lp_coop_a_broker.fetch_hk_prices([s for s in LP_SYMBOL_META if s != LP_CASH_ANCHOR_SYMBOL])
+                canon_hk_blocked_c = {
+                    c_sym
+                    for lp_s, c_sym in LP_TO_CANONICAL_SYMBOL.items()
+                    if lp_s != LP_CASH_ANCHOR_SYMBOL
+                    and hk_px_c.get(lp_s, 0.0) > 0
+                    and hk_stops_c.get(lp_s, 0.0) > 0
+                    and hk_px_c[lp_s] < hk_stops_c[lp_s]
+                }
+
+                cb_px_map = self.lp_coop_hf_broker.fetch_hk_prices(list(HF_LP_SYMBOL_META.keys()))
+                cb_sum = self.lp_coop_hf_broker.get_account_summary(cb_px_map, fx)
+                total_coop_eq_cny = max(1.0, float(ca_sum.total_equity_cny) + float(cb_sum.total_pnl_cny))
+
+                coop_plan_a = self.strategy.build_live_rebalance_plan(
+                    high_df,
+                    low_df,
+                    close_df,
+                    live_prices=live_prices,
+                    current_positions=ca_canon_pos,
+                    available_sellable_qty=dict(ca_canon_pos),
+                    portfolio_equity_cny=total_coop_eq_cny,
+                    fx_hkdcny=fx,
+                    ignore_cn_lot_cap=True,
+                    vol_df=vol_df,
+                    cooldown_symbols=canon_ca_cd | canon_hk_blocked_c,
+                    extra_friction_by_symbol=LP_EXTRA_STAMP_FRICTION,
+                    open_df=open_df,
+                )
+
+                active_ca_open = [o for o in ca_orders_now if o["status"] == "PENDING_OPEN"]
+                pending_ca_off_buy_cny = sum(
+                    float(o.get("remaining_notional_cny", abs(float(o["net_cash_delta_cny"]))))
+                    for o in active_ca_open
+                    if o["side"] == "BUY" and o["symbol"] != LP_CASH_ANCHOR_SYMBOL
+                )
+                ca_occ_off_cny += pending_ca_off_buy_cny
+
+                last_ca_reb = str(d_state.get("last_coop_a_rebalance_date", "") or "")
+                if ca_pos and not last_ca_reb:
+                    last_ca_reb = today_s
+                    d_state["last_coop_a_rebalance_date"] = last_ca_reb
+                ca_sessions = 999
+                if last_ca_reb:
+                    ca_sessions = int((close_df.index > pd.Timestamp(last_ca_reb)).sum())
+                    if hk_open and today_s > last_ca_reb and str(close_df.index[-1].date()) < today_s:
+                        ca_sessions += 1
+
+                is_ca_bootstrap = (len(ca_pos) == 0 and len(active_ca_open) == 0)
+                is_ca_sched = (len(ca_pos) > 0 and ca_sessions >= self.strat_cfg.rebalance_interval_days)
+                has_ca_followup = bool(d_state.get("coop_a_pending_rebalance_followup", False))
+                ca_stopped_today = any(s.get("symbol") in LP_SYMBOL_META for s in coop_stopped)
+                ca_rebalance_due = bool(is_ca_bootstrap or is_ca_sched or has_ca_followup or ca_stopped_today)
+
+                cb_pos_pre = self.lp_coop_hf_broker.get_positions(cb_px_map, fx, sleeve_equity_cny=total_coop_eq_cny)
+                cb_mv_pre_cny = sum(float(p.market_value_cny) for p in cb_pos_pre)
+                tgt_off_w_ca = sum(
+                    float(w) for sym_k, w in coop_plan_a.target_weights.items() if sym_k != DEFENSIVE_BOND_SYMBOL
+                )
+                occ_w_ca: Dict[str, float] = {}
+                for p_ca in ca_pos:
+                    if p_ca.symbol == LP_CASH_ANCHOR_SYMBOL:
+                        continue
+                    c_sym_ca = LP_TO_CANONICAL_SYMBOL.get(p_ca.symbol)
+                    if c_sym_ca:
+                        occ_w_ca[c_sym_ca] = occ_w_ca.get(c_sym_ca, 0.0) + float(p_ca.market_value_cny) / total_coop_eq_cny
+                eff_w_ca = dict(coop_plan_a.target_weights) if ca_rebalance_due else (occ_w_ca or dict(coop_plan_a.target_weights))
+                coop_excl_set = compute_cooperative_excluded_hf_symbols(
+                    eff_w_ca,
+                    trailing_offensive_max_weight=max(
+                        tgt_off_w_ca if ca_rebalance_due else 0.0,
+                        ca_occ_off_cny / total_coop_eq_cny,
+                    ),
+                    hk_bull_direq_thresh=self.hf_strategy.cfg.coop_hk_bull_direq_thresh,
+                    hk_bull_off_thresh=self.hf_strategy.cfg.coop_hk_bull_off_thresh,
+                    hk_bear_hklong_thresh=self.hf_strategy.cfg.coop_hk_bear_hklong_thresh,
+                )
+                coop_excl_list = sorted(coop_excl_set)
+
+                coop_quota_info = compute_dynamic_idle_hf_quota(
+                    total_shared_equity_cny=total_coop_eq_cny,
+                    engine_a_occupied_offensive_cny=ca_occ_off_cny,
+                    engine_a_target_offensive_weight=tgt_off_w_ca,
+                    engine_a_rebalance_due=ca_rebalance_due,
+                    hf_current_mv_cny=cb_mv_pre_cny,
+                    reserve_ratio=self.shared_idle_reserve_ratio,
+                    min_hf_budget_cny=self.min_hf_shared_budget_cny,
+                )
+                self.lp_coop_a_broker.set_delegated_hf_budget(coop_quota_info.hf_quota_cny)
+                self.lp_coop_hf_broker.set_dynamic_working_budget(coop_quota_info.hf_quota_cny)
+
+                cb_synced_via_recall = False
+                if coop_quota_info.need_priority_recall:
+                    cb_recall_plan = self.hf_strategy.build_live_hf_plan(
+                        live_prices_hkd=cb_px_map,
+                        current_positions={p.symbol: p.total_qty for p in cb_pos_pre},
+                        portfolio_equity_cny=coop_quota_info.hf_quota_cny,
+                        fx_hkdcny=fx,
+                        cooldown_symbols=active_cb_cd,
+                        current_drawdown_pct=cb_sum.max_drawdown_pct,
+                        provider=self.provider,
+                        allow_live_topup=is_prod_runtime,
+                        excluded_symbols=coop_excl_set,
+                    )
+                    coop_hf_regime = cb_recall_plan.market_regime
+                    coop_submitted.extend(
+                        r.to_dict()
+                        for r in self.lp_coop_hf_broker.sync_hf_target_weights(
+                            cb_recall_plan.target_weights,
+                            cb_recall_plan.stop_prices_hkd,
+                            fx,
+                            today_s,
+                            cooldown_symbols=active_cb_cd,
+                        )
+                    )
+                    d_state["coop_hf_pending_rebalance_followup"] = bool(self.lp_coop_hf_broker.last_sync_has_deferred_buys)
+                    d_state["last_coop_hf_rebalance_ts"] = now_iso_c
+                    cb_synced_via_recall = True
+
+                if ca_rebalance_due:
+                    ca_recs = [
+                        r.to_dict()
+                        for r in self.lp_coop_a_broker.sync_target_weights(
+                            coop_plan_a.target_weights,
+                            fx,
+                            today_s,
+                            cooldown_lp_symbols=active_ca_cd,
+                        )
+                    ]
+                    coop_submitted.extend(ca_recs)
+                    d_state["coop_a_pending_rebalance_followup"] = bool(self.lp_coop_a_broker.last_sync_has_deferred_buys)
+                    if is_ca_sched or (is_ca_bootstrap and len(ca_recs) > 0):
+                        d_state["last_coop_a_rebalance_date"] = today_s
+                    d_state["last_coop_a_signal_date"] = coop_plan_a.signal_date
+
+                cb_pos_now = self.lp_coop_hf_broker.get_positions(
+                    cb_px_map, fx, sleeve_equity_cny=max(coop_quota_info.hf_quota_cny, 1.0)
+                )
+                cb_cur_pos = {p.symbol: p.total_qty for p in cb_pos_now}
+                cb_plan = self.hf_strategy.build_live_hf_plan(
+                    live_prices_hkd=cb_px_map,
+                    current_positions=cb_cur_pos,
+                    portfolio_equity_cny=coop_quota_info.hf_quota_cny,
+                    fx_hkdcny=fx,
+                    cooldown_symbols=active_cb_cd,
+                    current_drawdown_pct=cb_sum.max_drawdown_pct,
+                    provider=self.provider,
+                    allow_live_topup=is_prod_runtime,
+                    excluded_symbols=coop_excl_set,
+                )
+                coop_hf_regime = cb_plan.market_regime
+
+                if not cb_synced_via_recall:
+                    active_cb_open = [o for o in cb_orders_now if o["status"] == "PENDING_OPEN"]
+                    expected_cb_syms = {
+                        s
+                        for s, w in cb_plan.target_weights.items()
+                        if w > 0.01
+                        and s not in active_cb_cd
+                        and (
+                            cb_px_map.get(s, 0.0) <= 0
+                            or cb_plan.stop_prices_hkd.get(s, 0.0) <= 0
+                            or cb_px_map[s] >= cb_plan.stop_prices_hkd[s]
+                        )
+                    }
+                    last_cb_ts = str(d_state.get("last_coop_hf_rebalance_ts", "") or "")
+                    cb_hours_elapsed = 999.0
+                    if last_cb_ts:
+                        try:
+                            p_cb = dt.datetime.fromisoformat(last_cb_ts.replace("Z", "+00:00"))
+                            r_cb = now_dt if p_cb.tzinfo is None else dt.datetime.now(p_cb.tzinfo)
+                            cb_hours_elapsed = (r_cb - p_cb).total_seconds() / 3600.0
+                        except Exception:
+                            cb_hours_elapsed = 999.0
+
+                    is_cb_bootstrap = (len(cb_pos_now) == 0 and len(active_cb_open) == 0 and bool(expected_cb_syms))
+                    is_cb_intraday_due = (hk_open and cb_hours_elapsed >= float(self.hf_strategy.cfg.rebalance_interval_hours))
+                    has_cb_followup = bool(d_state.get("coop_hf_pending_rebalance_followup", False))
+                    cb_stopped_today = any(s.get("symbol") in HF_LP_SYMBOL_META for s in coop_stopped)
+                    has_excluded_held = any(s_h in coop_excl_set for s_h in cb_cur_pos)
+
+                    if is_cb_bootstrap or is_cb_intraday_due or has_cb_followup or cb_stopped_today or has_excluded_held:
+                        cb_recs = [
+                            r.to_dict()
+                            for r in self.lp_coop_hf_broker.sync_hf_target_weights(
+                                cb_plan.target_weights,
+                                cb_plan.stop_prices_hkd,
+                                fx,
+                                today_s,
+                                cooldown_symbols=active_cb_cd,
+                            )
+                        ]
+                        coop_submitted.extend(cb_recs)
+                        d_state["coop_hf_pending_rebalance_followup"] = bool(self.lp_coop_hf_broker.last_sync_has_deferred_buys)
+                        if is_cb_intraday_due or (is_cb_bootstrap and len(cb_recs) > 0):
+                            d_state["last_coop_hf_rebalance_ts"] = now_iso_c
+            except Exception as coop_exc:
+                coop_submitted = [{"error": str(coop_exc)}]
+                self.notifier.notify_system_alert(str(coop_exc), "长桥单20万正交协同专户同步异常")
+
         self._save_daemon_state(d_state)
 
         status_payload = {
@@ -1205,13 +1500,23 @@ class PaperTradingDaemon:
             "hf_new_orders": len([x for x in hf_submitted if "error" not in x]),
             "hf_chased_orders": len(hf_chased),
             "hf_stopped_orders": len(hf_stopped),
+            "coop_sleeve_active": bool(coop_enabled_on_lp),
+            "coop_hf_quota_cny": coop_quota_info.hf_quota_cny if coop_quota_info else 0.0,
+            "coop_excluded_hf_symbols": coop_excl_list,
+            "coop_hf_market_regime": coop_hf_regime,
+            "coop_new_orders": len([x for x in coop_submitted if "error" not in x]),
+            "coop_chased_orders": len(coop_chased),
+            "coop_stopped_orders": len(coop_stopped),
         }
         lp_errs = [str(x["error"]) for x in lp_submitted if "error" in x]
         hf_errs = [str(x["error"]) for x in hf_submitted if "error" in x]
+        coop_errs = [str(x["error"]) for x in coop_submitted if "error" in x]
         if lp_errs:
             status_payload["longport_error"] = lp_errs[0]
         if hf_errs:
             status_payload["hf_error"] = hf_errs[0]
+        if coop_errs:
+            status_payload["coop_error"] = coop_errs[0]
         atomic_write_json(self.heartbeat_path, status_payload)
         return status_payload
 
