@@ -48,6 +48,7 @@ from ah_quant.strategy.intraday_hf_t0 import (
     HF_BEAR_SYMBOLS,
     HF_SYMBOLS,
     HFStrategyConfig,
+    compute_cooperative_excluded_hf_symbols,
     compute_dynamic_idle_hf_quota,
     load_hf_hourly_bars,
 )
@@ -344,17 +345,21 @@ class PaperTradingDaemon:
         }
         sc_m = pd.DataFrame({s: feats[s]["score"].reindex(master_idx).ffill().fillna(0.0) for s in HF_SYMBOLS})
         vol_m = pd.DataFrame({s: feats[s]["ann_vol"].reindex(master_idx).ffill().fillna(0.35) for s in HF_SYMBOLS})
+        momf_m = pd.DataFrame({s: feats[s]["mom_fast"].reindex(master_idx).ffill().fillna(0.0) for s in HF_SYMBOLS})
         momm_m = pd.DataFrame({s: feats[s]["mom_mid"].reindex(master_idx).ffill().fillna(0.0) for s in HF_SYMBOLS})
+        moms_m = pd.DataFrame({s: feats[s]["mom_slow"].reindex(master_idx).ffill().fillna(0.0) for s in HF_SYMBOLS})
         emam_m = pd.DataFrame({s: feats[s]["ema_mid"].reindex(master_idx).ffill().bfill() for s in HF_SYMBOLS})
         emas_m = pd.DataFrame({s: feats[s]["ema_slow"].reindex(master_idx).ffill().bfill() for s in HF_SYMBOLS})
         er_m = pd.DataFrame({s: feats[s]["er"].reindex(master_idx).ffill().fillna(0.0) for s in HF_SYMBOLS})
         cmf_m = pd.DataFrame({s: feats[s]["cmf"].reindex(master_idx).ffill().fillna(0.0) for s in HF_SYMBOLS})
         rsi_m = pd.DataFrame({s: feats[s]["rsi"].reindex(master_idx).ffill().fillna(50.0) for s in HF_SYMBOLS})
         stop_m = pd.DataFrame({s: feats[s]["stop"].reindex(master_idx).ffill().fillna(0.0) for s in HF_SYMBOLS})
+        atr_m = pd.DataFrame({s: feats[s]["atr"].reindex(master_idx).ffill().bfill() for s in HF_SYMBOLS})
         c_raw = pd.DataFrame({s: feats[s]["close"].reindex(master_idx) for s in HF_SYMBOLS})
         traded_m = c_raw.notna()
         close_m = c_raw.ffill().bfill()
         open_m = pd.DataFrame({s: feats[s]["open"].reindex(master_idx).fillna(close_m[s]) for s in HF_SYMBOLS})
+        high_m = pd.DataFrame({s: feats[s]["high"].reindex(master_idx).fillna(close_m[s]) for s in HF_SYMBOLS})
         ret_m = close_m.pct_change().fillna(0.0)
 
         _o_u, _h_u, _l_u, close_u, _v_u, _t_u = self.provider.load_universe_panels("2024-01-01")
@@ -364,9 +369,12 @@ class PaperTradingDaemon:
 
         start_bar_i = int(np.searchsorted(master_idx, pd.Timestamp(start_dt_s)))
         cd = {s: 0 for s in HF_SYMBOLS}
+        pos_track: Dict[str, dict] = {}
         c_cfg = self.hf_strategy.cfg
         cur_day = ""
         last_regime = "HF_GLOBAL_BULL_TURBO"
+        peak_eq_cny = float(self.hf_wf_broker.initial_capital_cny)
+        min_entry_hkd = min(c_cfg.min_trade_notional_hkd * 0.5, 8_000.0)
 
         for i in range(max(180, start_bar_i), len(master_idx) - 1):
             ts_bar = master_idx[i]
@@ -387,8 +395,39 @@ class PaperTradingDaemon:
                     cd[s] -= 1
 
             px_now_map = {s: float(close_m[s].iat[i]) for s in HF_SYMBOLS}
-            self.hf_wf_broker.ratchet_stop_prices({s: float(stop_m[s].iat[i]) for s in HF_SYMBOLS})
             held_pos = {p.symbol: p for p in self.hf_wf_broker.get_positions(px_now_map, fx, as_of_date=d_bar)}
+
+            ratchet_updates: Dict[str, float] = {}
+            for s, p_obj in held_pos.items():
+                h_bar = max(float(high_m[s].iat[i]), px_now_map[s])
+                tr_st = pos_track.setdefault(
+                    s,
+                    {
+                        "entry_px": p_obj.avg_cost,
+                        "peak": max(p_obj.avg_cost, h_bar),
+                        "highs": [max(p_obj.avg_cost, h_bar)],
+                        "stop": p_obj.stop_price,
+                    },
+                )
+                tr_st["peak"] = max(tr_st["peak"], h_bar)
+                tr_st["highs"].append(h_bar)
+                if len(tr_st["highs"]) > 54:
+                    tr_st["highs"].pop(0)
+                tr_st["stop"] = round(
+                    self.hf_strategy.compute_position_trailing_stop(
+                        is_bear=(s in HF_BEAR_SYMBOLS),
+                        entry_price_hkd=tr_st["entry_px"],
+                        peak_since_entry_hkd=tr_st["peak"],
+                        recent_high_54h_since_entry_hkd=max(tr_st["highs"]),
+                        atr_hkd=float(atr_m[s].iat[i]),
+                        prev_stop_hkd=tr_st["stop"],
+                    ),
+                    4,
+                )
+                ratchet_updates[s] = tr_st["stop"]
+            if ratchet_updates:
+                self.hf_wf_broker.ratchet_stop_prices(ratchet_updates)
+                held_pos = {p.symbol: p for p in self.hf_wf_broker.get_positions(px_now_map, fx, as_of_date=d_bar)}
 
             stopped_any = False
             for s, p_obj in list(held_pos.items()):
@@ -405,6 +444,7 @@ class PaperTradingDaemon:
                         timestamp_override=ts_next.isoformat(),
                     )
                     cd[s] = c_cfg.cooldown_hours
+                    pos_track.pop(s, None)
                     del held_pos[s]
                     stopped_any = True
 
@@ -413,24 +453,34 @@ class PaperTradingDaemon:
                 for s in HF_SYMBOLS:
                     if not bool(traded_m[s].iat[i + 1]):
                         continue
+                    is_h = s in held_pos
+                    px_c = px_now_map[s]
+                    pre_st = float(stop_m[s].iat[i])
+                    above_st = (px_c >= held_pos[s].stop_price) if is_h else (px_c >= pre_st)
                     qual, adj_sc = self.hf_strategy._qualifies_candidate(
                         is_bear=(s in HF_BEAR_SYMBOLS),
-                        is_held=(s in held_pos),
+                        is_held=is_h,
                         in_cooldown=(cd[s] > 0),
-                        above_stop=True,
+                        above_stop=above_st,
                         score=float(sc_m[s].iat[i]),
                         mom_mid=float(momm_m[s].iat[i]),
-                        price=px_now_map[s],
+                        price=px_c,
                         ema_mid=float(emam_m[s].iat[i]),
                         ema_slow=float(emas_m[s].iat[i]),
                         trend_r2=float(er_m[s].iat[i]),
                         cmf=float(cmf_m[s].iat[i]),
                         rsi=float(rsi_m[s].iat[i]),
+                        mom_fast=float(momf_m[s].iat[i]),
+                        mom_slow=float(moms_m[s].iat[i]),
+                        pre_entry_stop=pre_st,
+                        atr=float(atr_m[s].iat[i]),
                     )
                     if qual:
                         cands.append((adj_sc, s))
                 cands.sort(reverse=True)
                 sum_now = self.hf_wf_broker.get_account_summary(px_now_map, fx, as_of_date=d_bar)
+                peak_eq_cny = max(peak_eq_cny, sum_now.total_equity_cny)
+                cur_dd = sum_now.total_equity_cny / max(peak_eq_cny, 1.0) - 1.0
                 eq_hkd = sum_now.total_equity_cny / max(fx, 0.5)
                 eff_top_k = 1 if eq_hkd < c_cfg.single_slot_equity_threshold_hkd else c_cfg.top_k
                 chosen = self.hf_strategy._select_orthogonal_axes(cands, eff_top_k)
@@ -447,7 +497,8 @@ class PaperTradingDaemon:
                     raw_w = np.array([inv_v[s] / sum_iv for s in chosen])
                     cov_sub = ret_m[chosen].iloc[max(0, i - 72) : i + 1].cov().to_numpy() * HF_ANNUAL_BARS
                     p_vol = float(np.sqrt(max(float(raw_w @ np.nan_to_num(cov_sub) @ raw_w), 0.01)))
-                    gross = min(0.95, c_cfg.target_annual_vol / max(p_vol, 0.10))
+                    dd_mult = 0.72 if cur_dd < -0.10 else (0.86 if cur_dd < -0.06 else 1.0)
+                    gross = min(0.95, (c_cfg.target_annual_vol * dd_mult) / max(p_vol, 0.10))
                     boost = 1.30 if eff_top_k == 1 else 1.0
                     for idx_s, s in enumerate(chosen):
                         cap_w = min(0.85, (c_cfg.max_bear_weight if s in HF_BEAR_SYMBOLS else c_cfg.max_bull_weight) * boost)
@@ -470,6 +521,9 @@ class PaperTradingDaemon:
                             reason="[高频T+0] 3h轴线轮动平仓",
                             timestamp_override=ts_next.isoformat(),
                         )
+                        if c_cfg.rotation_cooldown_hours > 0:
+                            cd[s] = max(cd[s], c_cfg.rotation_cooldown_hours)
+                        pos_track.pop(s, None)
                         del held_pos[s]
                     elif cur_w - tw > c_cfg.rebalance_band:
                         px_o = float(open_m[s].iat[i + 1])
@@ -486,6 +540,8 @@ class PaperTradingDaemon:
                                 reason="[高频T+0] 波动率目标减仓",
                                 timestamp_override=ts_next.isoformat(),
                             )
+                            if p_obj.total_qty - sell_q <= 0:
+                                pos_track.pop(s, None)
 
                 held_pos = {p.symbol: p for p in self.hf_wf_broker.get_positions(px_now_map, fx, as_of_date=d_next)}
                 for s in chosen:
@@ -498,19 +554,48 @@ class PaperTradingDaemon:
                         px_i = float(open_m[s].iat[i + 1])
                         tgt_q = int((eq_hkd * 0.985 * tw) // (px_i * 100)) * 100
                         buy_q = ((tgt_q - cur_q) // 100) * 100
-                        if buy_q >= 100 and (cur_q == 0 or buy_q * px_i >= min_ord_hkd):
-                            self.hf_wf_broker.place_order(
+                        notional = buy_q * px_i
+                        if buy_q >= 100 and (cur_q == 0 or notional >= min_ord_hkd) and notional >= min_entry_hkd:
+                            st_init = round(
+                                self.hf_strategy.compute_position_trailing_stop(
+                                    is_bear=(s in HF_BEAR_SYMBOLS),
+                                    entry_price_hkd=px_i,
+                                    peak_since_entry_hkd=px_i,
+                                    recent_high_54h_since_entry_hkd=px_i,
+                                    atr_hkd=float(atr_m[s].iat[i]),
+                                ),
+                                4,
+                            )
+                            rec = self.hf_wf_broker.place_order(
                                 symbol=s,
                                 side="BUY",
                                 qty=buy_q,
                                 market_price=px_i,
                                 fx_hkdcny=fx,
                                 trade_date=d_next,
-                                stop_price=float(stop_m[s].iat[i]),
+                                stop_price=st_init if s not in pos_track else pos_track[s]["stop"],
                                 reason=f"[高频T+0] 多空双向涡轮入选 ({HF_AXIS_OF[s]}轴)",
                                 timestamp_override=ts_next.isoformat(),
                                 allow_cash_scale_down=True,
                             )
+                            if rec.status == "FILLED":
+                                fill_p = float(rec.fill_price)
+                                if s in pos_track and cur_q > 0:
+                                    pos_track[s]["entry_px"] = (cur_q * pos_track[s]["entry_px"] + rec.qty * fill_p) / (cur_q + rec.qty)
+                                    pos_track[s]["peak"] = max(pos_track[s]["peak"], fill_p)
+                                    pos_track[s]["highs"].append(fill_p)
+                                else:
+                                    st_f = round(
+                                        self.hf_strategy.compute_position_trailing_stop(
+                                            is_bear=(s in HF_BEAR_SYMBOLS),
+                                            entry_price_hkd=fill_p,
+                                            peak_since_entry_hkd=fill_p,
+                                            recent_high_54h_since_entry_hkd=fill_p,
+                                            atr_hkd=float(atr_m[s].iat[i]),
+                                        ),
+                                        4,
+                                    )
+                                    pos_track[s] = {"entry_px": fill_p, "peak": fill_p, "highs": [fill_p], "stop": st_f}
 
         final_d = str(master_idx[-1].date())
         final_px = {s: float(close_m[s].iloc[-1]) for s in HF_SYMBOLS}
@@ -563,6 +648,11 @@ class PaperTradingDaemon:
                     live_prices, prev_closes, fx, today_s, open_markets, live_quotes=quotes
                 )
             ]
+            if self.runtime_dir.resolve() == RUNTIME_DIR.resolve() and self.wf_broker.get_orders(status="PENDING_OPEN"):
+                self.wf_broker.advance_trading_day(today_s)
+                self.wf_broker.sweep_pending_orders(
+                    live_prices, prev_closes, fx, today_s, open_markets, live_quotes=quotes
+                )
             if swept_orders and self.app_cfg.get("broker_mode") != "longport":
                 self.notifier.detect_and_notify_fills(swept_orders, "本地20万A+H仿真账本")
 
@@ -688,6 +778,7 @@ class PaperTradingDaemon:
         hf_stopped = []
         hf_regime = "HF_DISABLED"
         shared_quota_info: Optional[DynamicIdleQuota] = None
+        coop_excluded_hf_syms: set[str] = set()
         hf_already_synced_via_recall = False
         is_prod_runtime = (self.runtime_dir.resolve() == RUNTIME_DIR.resolve())
 
@@ -840,6 +931,25 @@ class PaperTradingDaemon:
                     tgt_off_w_a = sum(
                         float(w) for sym_k, w in lp_plan.target_weights.items() if sym_k != DEFENSIVE_BOND_SYMBOL
                     )
+                    occ_weights_a: Dict[str, float] = {}
+                    denom_eq_a = max(total_shared_eq_cny, 1.0)
+                    for p_a in lp_positions_now:
+                        if p_a.symbol == LP_CASH_ANCHOR_SYMBOL:
+                            continue
+                        c_sym_a = LP_TO_CANONICAL_SYMBOL.get(p_a.symbol)
+                        if c_sym_a:
+                            occ_weights_a[c_sym_a] = occ_weights_a.get(c_sym_a, 0.0) + float(p_a.market_value_cny) / denom_eq_a
+                    eff_weights_a = dict(lp_plan.target_weights) if lp_rebalance_due else (occ_weights_a or dict(lp_plan.target_weights))
+                    coop_excluded_hf_syms = compute_cooperative_excluded_hf_symbols(
+                        eff_weights_a,
+                        trailing_offensive_max_weight=max(
+                            tgt_off_w_a if lp_rebalance_due else 0.0,
+                            lp_occupied_offensive_cny / denom_eq_a,
+                        ),
+                        hk_bull_direq_thresh=self.hf_strategy.cfg.coop_hk_bull_direq_thresh,
+                        hk_bull_off_thresh=self.hf_strategy.cfg.coop_hk_bull_off_thresh,
+                        hk_bear_hklong_thresh=self.hf_strategy.cfg.coop_hk_bear_hklong_thresh,
+                    )
                     shared_quota_info = compute_dynamic_idle_hf_quota(
                         total_shared_equity_cny=total_shared_eq_cny,
                         engine_a_occupied_offensive_cny=lp_occupied_offensive_cny,
@@ -869,6 +979,7 @@ class PaperTradingDaemon:
                             current_drawdown_pct=hf_sum_pre.max_drawdown_pct,
                             provider=self.provider,
                             allow_live_topup=is_prod_runtime,
+                            excluded_symbols=coop_excluded_hf_syms,
                         )
                         hf_regime = hf_recall_plan.market_regime
                         hf_submitted = [
@@ -961,6 +1072,7 @@ class PaperTradingDaemon:
                     current_drawdown_pct=hf_summary.max_drawdown_pct,
                     provider=self.provider,
                     allow_live_topup=is_prod_runtime,
+                    excluded_symbols=(coop_excluded_hf_syms if self.enable_dynamic_idle_sharing else None),
                 )
                 hf_regime = hf_plan.market_regime
 

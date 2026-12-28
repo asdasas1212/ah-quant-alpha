@@ -1,13 +1,14 @@
 """
-Multi-Horizon Cross-Market Factor Library for A+H Quantitative Strategy (v2).
+Multi-Horizon Cross-Market Factor Library for A+H Quantitative Strategy (v2.2).
 
 Factors computed strictly from causal historical data up to bar `t` (zero lookahead):
 - Risk-Adjusted Momentum (10d, 20d, 60d return / realized annualized volatility)
 - Kaufman Trend Efficiency Ratio (20d directional displacement / cumulative path length)
 - Chaikin Money Flow (`CMF-20` causal volume-price accumulation/distribution confirmation)
 - Short-Horizon Blow-Off Overheat Guard (5d vertical surge & MA20 extension penalty)
-- Dual Moving Average Structure (MA20, MA50) & Wilder RSI-14
-- Wilder ATR-14 & 15-Day Rolling High (Chandelier trailing stop anchor)
+- Pre-Entry Stale Chandelier Stop Proximity Guard (`Close - ChandelierStop >= k * ATR14`)
+- Defensive Sovereign Bond (`511010.SH`) Opportunity-Cost & Bear-Breadth Dynamic Alpha Hurdle
+- Dual Moving Average Structure (MA20, MA50), Wilder RSI-14, Wilder ATR-14 & 15-Day Rolling High
 - Cross-Market Breadth Thermometer (% of A+H risk equities above MA20 & MA50)
 """
 from __future__ import annotations
@@ -19,7 +20,7 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-from ah_quant.universe import ASSET_BY_SYMBOL
+from ah_quant.universe import ASSET_BY_SYMBOL, DEFENSIVE_BOND_SYMBOL
 
 
 @dataclass
@@ -57,6 +58,8 @@ class FactorSnapshot:
     breadth_composite_pct: float
     market_regime: str  # "BULL_EXPANSION" | "STRUCTURAL_ROTATION" | "DEFENSIVE_BEAR"
     rankings: List[AssetFactorRow]
+    defensive_entry_hurdle: float = 0.10
+    bond_opportunity_score: float = 0.0
 
     def to_dict(self) -> dict:
         return {
@@ -65,6 +68,8 @@ class FactorSnapshot:
             "breadth_above_ma50_pct": self.breadth_above_ma50_pct,
             "breadth_composite_pct": self.breadth_composite_pct,
             "market_regime": self.market_regime,
+            "defensive_entry_hurdle": round(float(self.defensive_entry_hurdle), 4),
+            "bond_opportunity_score": round(float(self.bond_opportunity_score), 4),
             "rankings": [r.to_dict() for r in self.rankings],
         }
 
@@ -137,6 +142,21 @@ def compute_factor_panels(
     eff20 = ((close_df - close_df.shift(20)).abs() / abs_path20.replace(0.0, np.nan)).fillna(0.3)
     cmf20 = calc_cmf(high_df, low_df, close_df, vol_df, 20)
 
+    # Causal Sovereign Bond (`511010.SH`) Multi-Horizon Opportunity-Cost Score (CAPM risk-free trend benchmark)
+    if DEFENSIVE_BOND_SYMBOL in close_df.columns:
+        b_c = close_df[DEFENSIVE_BOND_SYMBOL]
+        b_r = rets[DEFENSIVE_BOND_SYMBOL]
+        b_v20 = (b_r.rolling(20).std() * math.sqrt(250.0)).clip(lower=0.018)
+        b_v60 = (b_r.rolling(60).std() * math.sqrt(250.0)).clip(lower=0.018)
+        b_r10 = mom10[DEFENSIVE_BOND_SYMBOL].fillna(0.0)
+        b_r20 = mom20[DEFENSIVE_BOND_SYMBOL].fillna(0.0)
+        b_r60 = mom60[DEFENSIVE_BOND_SYMBOL].fillna(0.0)
+        b_ma20 = ma20[DEFENSIVE_BOND_SYMBOL]
+        raw_bond_sc = 0.45 * (b_r20 / b_v20) + 0.35 * (b_r60 / b_v60) + 0.20 * (b_r10 / b_v20)
+        bond_score = raw_bond_sc.where(b_c >= b_ma20 * 0.999, 0.0).clip(lower=0.0, upper=1.2).fillna(0.0)
+    else:
+        bond_score = pd.Series(0.0, index=close_df.index)
+
     return {
         "vol20": vol20,
         "size_vol20": size_vol20,
@@ -152,7 +172,30 @@ def compute_factor_panels(
         "roll_high15": roll_high15,
         "eff20": eff20,
         "cmf20": cmf20,
+        "bond_score": bond_score,
     }
+
+
+def compute_defensive_hurdles(
+    breadth_0_to_1: float,
+    bond_score: float,
+    base_entry_hurdle: float = 0.10,
+    bond_hurdle_weight: float = 0.15,
+    bear_hurdle_weight: float = 0.55,
+    bear_breadth_pivot: float = 0.50,
+    incumbent_hurdle_scale: float = 0.30,
+) -> tuple[float, float]:
+    """
+    Compute causal dynamic alpha hurdles `(entry_hurdle, incumbent_hurdle)` incorporating:
+    1. Sovereign bond (`511010.SH`) risk-adjusted trend opportunity cost (`bond_hurdle_weight * bond_score`).
+    2. Bear-market breadth contraction risk premium (`bear_hurdle_weight * max(0, bear_breadth_pivot - breadth)`).
+    Prevents weak bear-market dead-cat bounces from displacing defensive `511010.SH` / `3053.HK` holdings.
+    """
+    b_clean = max(0.0, min(1.0, 0.0 if pd.isna(breadth_0_to_1) else float(breadth_0_to_1)))
+    b_sc = max(0.0, min(1.2, 0.0 if pd.isna(bond_score) else float(bond_score)))
+    bear_gap = max(0.0, float(bear_breadth_pivot) - b_clean)
+    opp_cost = float(bond_hurdle_weight) * b_sc + float(bear_hurdle_weight) * bear_gap
+    return float(base_entry_hurdle) + opp_cost, float(incumbent_hurdle_scale) * opp_cost
 
 
 def score_single_asset(
@@ -173,6 +216,12 @@ def score_single_asset(
     cmf_v: float = 0.0,
     min_entry_cmf: float = -0.25,
     extra_friction_penalty: float = 0.0,
+    cmf_score_weight: float = 0.16,
+    entry_hurdle: float = 0.10,
+    incumbent_hurdle: float = 0.0,
+    atr_v: Optional[float] = None,
+    chand_stop_v: Optional[float] = None,
+    min_entry_stop_atr: float = 1.00,
 ) -> tuple[bool, float]:
     """Return (trend_qualified, composite_alpha_score) for a candidate asset."""
     spec = ASSET_BY_SYMBOL[symbol]
@@ -184,11 +233,25 @@ def score_single_asset(
     r5_clean = 0.0 if pd.isna(r5) else float(r5)
     cmf_clean = 0.0 if pd.isna(cmf_v) else float(cmf_v)
 
+    # Pre-Entry Stale Chandelier Stop Proximity Guard: avoid entering right above a trailing-stop cliff
+    has_stop_cushion = True
+    if (
+        (not is_incumbent)
+        and min_entry_stop_atr > 0.0
+        and atr_v is not None
+        and chand_stop_v is not None
+        and pd.notna(atr_v)
+        and pd.notna(chand_stop_v)
+        and float(atr_v) > 0.0
+    ):
+        has_stop_cushion = (float(close_v) - float(chand_stop_v)) >= float(min_entry_stop_atr) * float(atr_v)
+
     # Absolute Dual-Horizon Trend Filter + Anti-Distribution Entry Filter (RSI <= 78 & CMF20 >= -0.25)
     qualified = (
         close_v >= ma50_v
         and close_v >= ma20_v * 0.985
         and (0.6 * r20 + 0.4 * r60) > 0.0
+        and has_stop_cushion
         and (is_incumbent or (rsi_v <= max_entry_rsi and cmf_clean >= min_entry_cmf))
     )
 
@@ -197,7 +260,7 @@ def score_single_asset(
     blowoff_penalty = (
         2.0 * max(0.0, r5_clean - 0.11)
         + 1.5 * max(0.0, close_v / max(ma20_v, 1e-6) - 1.13)
-        - 0.10 * cmf_clean
+        - float(cmf_score_weight) * cmf_clean
     )
     raw_score = (
         0.45 * (r20 / max(v20, 0.09))
@@ -208,7 +271,7 @@ def score_single_asset(
         + incumbent_bonus
         - blowoff_penalty
     )
-    min_score = 0.0 if is_incumbent else 0.10
+    min_score = float(incumbent_hurdle) if is_incumbent else float(entry_hurdle)
     return bool(qualified and raw_score > min_score), round(float(raw_score), 4)
 
 
@@ -225,6 +288,13 @@ def compute_factor_snapshot(
     min_entry_cmf: float = -0.25,
     extra_friction_by_symbol: Optional[Dict[str, float]] = None,
     open_df: Optional[pd.DataFrame] = None,
+    min_entry_stop_atr: float = 1.00,
+    cmf_score_weight: float = 0.16,
+    base_entry_hurdle: float = 0.10,
+    bond_hurdle_weight: float = 0.15,
+    bear_hurdle_weight: float = 0.55,
+    bear_breadth_pivot: float = 0.50,
+    incumbent_hurdle_scale: float = 0.30,
 ) -> FactorSnapshot:
     """Build full human-inspectable factor ranking & regime thermometer as of `as_of_idx`."""
     inc = incumbents or set()
@@ -243,6 +313,17 @@ def compute_factor_snapshot(
         regime = "STRUCTURAL_ROTATION"
     else:
         regime = "DEFENSIVE_BEAR"
+
+    bond_sc = float(panels["bond_score"].at[dt]) if "bond_score" in panels else 0.0
+    dyn_entry_hurdle, dyn_inc_hurdle = compute_defensive_hurdles(
+        breadth_0_to_1=breadth,
+        bond_score=bond_sc,
+        base_entry_hurdle=base_entry_hurdle,
+        bond_hurdle_weight=bond_hurdle_weight,
+        bear_hurdle_weight=bear_hurdle_weight,
+        bear_breadth_pivot=bear_breadth_pivot,
+        incumbent_hurdle_scale=incumbent_hurdle_scale,
+    )
 
     rows: List[AssetFactorRow] = []
     for sym in close_df.columns:
@@ -283,6 +364,12 @@ def compute_factor_snapshot(
             cmf_v=cmf_v,
             min_entry_cmf=min_entry_cmf,
             extra_friction_penalty=extra_fric.get(sym, 0.0),
+            cmf_score_weight=cmf_score_weight,
+            entry_hurdle=dyn_entry_hurdle,
+            incumbent_hurdle=dyn_inc_hurdle,
+            atr_v=atr_v,
+            chand_stop_v=chand_stop,
+            min_entry_stop_atr=min_entry_stop_atr,
         )
         # Hard Chandelier Stop & Cooldown Enforcement (parity with historical backtest engine!)
         if sym in cd_set or (pd.notna(atr_v) and atr_v > 0 and c < chand_stop):
@@ -321,4 +408,6 @@ def compute_factor_snapshot(
         breadth_composite_pct=round(breadth * 100, 1),
         market_regime=regime,
         rankings=rows,
+        defensive_entry_hurdle=round(dyn_entry_hurdle, 4),
+        bond_opportunity_score=round(bond_sc, 4),
     )

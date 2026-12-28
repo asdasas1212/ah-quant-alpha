@@ -1,15 +1,15 @@
 """
-AH-Structural-MultiFactor-Alpha Strategy Engine (v2).
+AH-Structural-MultiFactor-Alpha Strategy Engine (v2.2).
 
-Core Empirical Mechanisms validated on 2024-2026 A-Share + HK Market Data (IS + OOS + 50-grid robustness):
+Core Empirical Mechanisms validated on 2024-2026 A-Share + HK Market Data (IS + OOS + 15-point plateau under HK$15 live fees):
 1. Multi-Horizon Risk-Adjusted Momentum (10d/20d/60d return-to-vol + Kaufman path efficiency)
-2. Chaikin Money Flow (`CMF-20`) Volume-Price Confirmation & 5-Day Vertical Blow-Off Overheat Guard
-3. Absolute Dual-Trend Qualification (`Close >= MA50` and `Close >= 0.985 * MA20`)
-4. Smooth Cross-Market Breadth Risk Scaling (`breadth_mult = clip(0.55 + 0.85 * breadth, 0.55, 1.08)`)
-5. Anti-Crowding Sector & High-Beta Caps (`max_per_category = 2`, `TECH + BROKER <= 2`, `BROKER <= 1`)
-6. Volatility-Targeted Position Sizing (`target_annual_vol = 18%`, single-asset cap `30%`)
-7. Daily Chandelier ATR-14 Trailing Stop + MA50 Breakdown Protection + 5-day Whipsaw Cooldown
-8. Dynamic Equity 1-Lot Affordability Alignment & Band-Consistent Bond Cash Sweep (eliminates 0-share ghost slots)
+2. Enhanced Chaikin Money Flow (`CMF-20`) Volume-Price Confirmation & 5-Day Vertical Blow-Off Overheat Guard
+3. Pre-Entry Stale Chandelier Stop Proximity Guard (`Close - ChandelierStop >= 1.0 * ATR14` for fresh entries)
+4. Sovereign Bond (`511010.SH`) Opportunity-Cost & Bear-Breadth Dynamic Alpha Hurdle (parks bear dead-cat bounces in bonds)
+5. Regime-Conditioned Sector & High-Beta Anti-Crowding (`max_per_category = 2` -> `1` for non-DIVIDEND & `TECH+BROKER <= 1` when `breadth < 42%`)
+6. GKYZ Volatility-Targeted Position Sizing + Ex-Ante 40-Day Covariance Cap (`target_annual_vol = 18%`, single-asset cap `30%`)
+7. Live-Fee & Stamp-Duty Aware Rebalance Hysteresis (`partial_rebalance_band = 8%`, `min_trade_notional_cny = ¥20,000` for non-exit trades)
+8. Daily Chandelier ATR-14 Trailing Stop + MA50 Breakdown Protection + 5-day Whipsaw Cooldown
 """
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ import pandas as pd
 
 from ah_quant.strategy.factors import (
     FactorSnapshot,
+    compute_defensive_hurdles,
     compute_factor_panels,
     compute_factor_snapshot,
     score_single_asset,
@@ -36,11 +37,22 @@ class StrategyConfig:
     max_high_beta_slots: int = 2
     rebalance_interval_days: int = 5
     rebalance_band: float = 0.04
+    partial_rebalance_band: float = 0.08
+    min_trade_notional_cny: float = 20_000.0
+    bond_sweep_min_lots: float = 1.4
     target_annual_vol: float = 0.18
     max_single_weight: float = 0.30
     atr_stop_multiplier: float = 3.0
+    min_entry_stop_atr: float = 1.00
     max_entry_rsi: float = 78.0
     min_entry_cmf: float = -0.25
+    cmf_score_weight: float = 0.16
+    base_entry_hurdle: float = 0.10
+    bond_hurdle_weight: float = 0.15
+    bear_hurdle_weight: float = 0.55
+    bear_breadth_pivot: float = 0.50
+    incumbent_hurdle_scale: float = 0.30
+    bear_breadth_slot_cut: float = 0.42
     breadth_floor_mult: float = 0.55
     breadth_slope_mult: float = 0.85
     cooldown_days: int = 5
@@ -100,6 +112,13 @@ class AHStructuralAlphaStrategy:
         b_mult = min(1.08, max(self.cfg.breadth_floor_mult, self.cfg.breadth_floor_mult + self.cfg.breadth_slope_mult * b))
         risk_cap = min(0.98, 0.55 + 0.80 * b)
         return b_mult, risk_cap
+
+    def _effective_slot_caps(self, breadth_0_to_1: float, category: str) -> tuple[int, int]:
+        """Regime-conditioned category & high-beta slot caps (prevents cyclical/commodity crowding in weak breadth)."""
+        in_weak_breadth = self.cfg.bear_breadth_slot_cut > 0.0 and float(breadth_0_to_1) < self.cfg.bear_breadth_slot_cut
+        eff_hb_cap = min(self.cfg.max_high_beta_slots, 1) if in_weak_breadth else self.cfg.max_high_beta_slots
+        eff_cat_cap = 1 if (in_weak_breadth and category != "DIVIDEND") else self.cfg.max_per_category
+        return eff_cat_cap, eff_hb_cap
 
     def generate_historical_weights(
         self,
@@ -163,6 +182,17 @@ class AHStructuralAlphaStrategy:
                 breadth = 0.65 * above20 + 0.35 * above50
                 b_mult, risk_cap = self._breadth_risk_budget(breadth)
 
+                bond_sc = float(panels["bond_score"].at[dt]) if "bond_score" in panels else 0.0
+                dyn_entry_hurdle, dyn_inc_hurdle = compute_defensive_hurdles(
+                    breadth_0_to_1=breadth,
+                    bond_score=bond_sc,
+                    base_entry_hurdle=self.cfg.base_entry_hurdle,
+                    bond_hurdle_weight=self.cfg.bond_hurdle_weight,
+                    bear_hurdle_weight=self.cfg.bear_hurdle_weight,
+                    bear_breadth_pivot=self.cfg.bear_breadth_pivot,
+                    incumbent_hurdle_scale=self.cfg.incumbent_hurdle_scale,
+                )
+
                 scores: Dict[str, float] = {}
                 for s in candidates:
                     if cooldown[s] > 0:
@@ -171,8 +201,10 @@ class AHStructuralAlphaStrategy:
                     rh_v = float(panels["roll_high15"].at[dt, s])
                     atr_v = float(panels["atr14"].at[dt, s])
                     m50_v = float(panels["ma50"].at[dt, s])
-                    if (atr_v > 0 and c_v < rh_v - self.cfg.atr_stop_multiplier * atr_v) or (c_v < m50_v * 0.975):
+                    chand_v = max(rh_v - self.cfg.atr_stop_multiplier * atr_v, m50_v * 0.975)
+                    if (atr_v > 0 and c_v < chand_v) or (c_v < m50_v * 0.975):
                         continue
+                    is_inc = current_alloc.get(s, 0.0) > 0.05
                     qual, sc = score_single_asset(
                         s,
                         c_v,
@@ -185,11 +217,17 @@ class AHStructuralAlphaStrategy:
                         float(panels["vol60"].at[dt, s]),
                         float(panels["eff20"].at[dt, s]),
                         float(panels["rsi14"].at[dt, s]),
-                        is_incumbent=(current_alloc.get(s, 0.0) > 0.05),
+                        is_incumbent=is_inc,
                         max_entry_rsi=self.cfg.max_entry_rsi,
                         r5=float(panels["mom5"].at[dt, s]),
                         cmf_v=float(panels["cmf20"].at[dt, s]),
                         min_entry_cmf=self.cfg.min_entry_cmf,
+                        cmf_score_weight=self.cfg.cmf_score_weight,
+                        entry_hurdle=dyn_entry_hurdle,
+                        incumbent_hurdle=dyn_inc_hurdle,
+                        atr_v=atr_v,
+                        chand_stop_v=chand_v,
+                        min_entry_stop_atr=self.cfg.min_entry_stop_atr,
                     )
                     if qual:
                         scores[s] = sc
@@ -201,11 +239,12 @@ class AHStructuralAlphaStrategy:
                 max_lot_budget = virt_equity * self.cfg.max_single_weight * 1.05
                 for s in ranked:
                     spec = ASSET_BY_SYMBOL[s]
-                    if cat_counts.get(spec.category, 0) >= self.cfg.max_per_category:
+                    eff_cat_cap, eff_hb_cap = self._effective_slot_caps(breadth, spec.category)
+                    if cat_counts.get(spec.category, 0) >= eff_cat_cap:
                         continue
                     if spec.category == "BROKER" and cat_counts.get("BROKER", 0) >= 1:
                         continue
-                    if spec.category in ("TECH", "BROKER") and high_beta_cnt >= self.cfg.max_high_beta_slots:
+                    if spec.category in ("TECH", "BROKER") and high_beta_cnt >= eff_hb_cap:
                         continue
                     fx = fx_hkdcny if spec.currency == "HKD" else 1.0
                     one_lot_cny = float(close_df.at[dt, s]) * spec.lot_size * fx
@@ -238,11 +277,20 @@ class AHStructuralAlphaStrategy:
                             for k in s_keys:
                                 new_alloc[k] *= sf
 
-                    # Dynamic 1-lot affordability floor alignment (eliminates 0-share ghost slots)
+                    # Minimum economical entry notional & 1-lot affordability floor alignment
+                    eff_min_entry = (
+                        min(self.cfg.min_trade_notional_cny, virt_equity * 0.115)
+                        if self.cfg.min_trade_notional_cny > 0.0
+                        else 0.0
+                    )
                     for s in list(new_alloc.keys()):
                         spec = ASSET_BY_SYMBOL[s]
                         fx = fx_hkdcny if spec.currency == "HKD" else 1.0
                         one_lot_cny = float(close_df.at[dt, s]) * spec.lot_size * fx
+                        is_inc = current_alloc.get(s, 0.0) > 0.05
+                        if (not is_inc) and eff_min_entry > 0.0 and (new_alloc[s] * virt_equity < eff_min_entry):
+                            new_alloc.pop(s)
+                            continue
                         if new_alloc[s] * virt_equity < one_lot_cny * 0.85:
                             min_w = (one_lot_cny * 1.02) / max(virt_equity, 1.0)
                             if min_w <= self.cfg.max_single_weight:
@@ -301,11 +349,19 @@ class AHStructuralAlphaStrategy:
             min_entry_cmf=self.cfg.min_entry_cmf,
             extra_friction_by_symbol=extra_friction_by_symbol,
             open_df=open_df,
+            min_entry_stop_atr=self.cfg.min_entry_stop_atr,
+            cmf_score_weight=self.cfg.cmf_score_weight,
+            base_entry_hurdle=self.cfg.base_entry_hurdle,
+            bond_hurdle_weight=self.cfg.bond_hurdle_weight,
+            bear_hurdle_weight=self.cfg.bear_hurdle_weight,
+            bear_breadth_pivot=self.cfg.bear_breadth_pivot,
+            incumbent_hurdle_scale=self.cfg.incumbent_hurdle_scale,
         )
         row_by_sym = {r.symbol: r for r in snapshot.rankings}
-        b_mult, risk_cap = self._breadth_risk_budget(snapshot.breadth_composite_pct / 100.0)
+        breadth_0_to_1 = snapshot.breadth_composite_pct / 100.0
+        b_mult, risk_cap = self._breadth_risk_budget(breadth_0_to_1)
 
-        # Select top_k qualified assets with sector cap, high-beta anti-crowding cap, live stop check & board-lot affordability
+        # Select top_k qualified assets with regime-conditioned sector/high-beta caps, live stop check & board-lot affordability
         selected: List[str] = []
         cat_counts: Dict[str, int] = {}
         high_beta_cnt = 0
@@ -318,11 +374,12 @@ class AHStructuralAlphaStrategy:
             px = live_prices.get(r.symbol, r.close)
             if r.chandelier_stop > 0 and px < r.chandelier_stop:
                 continue
-            if cat_counts.get(spec.category, 0) >= self.cfg.max_per_category:
+            eff_cat_cap, eff_hb_cap = self._effective_slot_caps(breadth_0_to_1, spec.category)
+            if cat_counts.get(spec.category, 0) >= eff_cat_cap:
                 continue
             if spec.category == "BROKER" and cat_counts.get("BROKER", 0) >= 1:
                 continue
-            if spec.category in ("TECH", "BROKER") and high_beta_cnt >= self.cfg.max_high_beta_slots:
+            if spec.category in ("TECH", "BROKER") and high_beta_cnt >= eff_hb_cap:
                 continue
             fx = fx_hkdcny if spec.currency == "HKD" else 1.0
             one_lot_cny = px * spec.lot_size * fx
@@ -356,8 +413,16 @@ class AHStructuralAlphaStrategy:
                 for k in s_keys:
                     target_weights[k] *= sf
 
-        if not ignore_cn_lot_cap:
-            for sym in list(target_weights.keys()):
+        eff_min_notional = (
+            min(self.cfg.min_trade_notional_cny, portfolio_equity_cny * 0.115)
+            if self.cfg.min_trade_notional_cny > 0.0
+            else 0.0
+        )
+        for sym in list(target_weights.keys()):
+            if (sym not in incumbents) and eff_min_notional > 0.0 and (target_weights[sym] * portfolio_equity_cny < eff_min_notional):
+                target_weights.pop(sym)
+                continue
+            if not ignore_cn_lot_cap:
                 spec = ASSET_BY_SYMBOL[sym]
                 px = live_prices.get(sym, row_by_sym[sym].close)
                 fx = fx_hkdcny if spec.currency == "HKD" else 1.0
@@ -406,9 +471,13 @@ class AHStructuralAlphaStrategy:
 
             cur_w = (cur_q * px * fx) / max(portfolio_equity_cny, 1.0)
             raw_tgt_w = (raw_tgt_qty * px * fx) / max(portfolio_equity_cny, 1.0)
-            # Suppress micro-churn within rebalance band AND track actual retained capital accurately!
-            if cur_q > 0 and raw_tgt_qty > 0 and abs(raw_tgt_w - cur_w) < self.cfg.rebalance_band:
+            delta_notional_cny = abs(raw_tgt_qty - cur_q) * px * fx
+            eff_band = max(self.cfg.rebalance_band, self.cfg.partial_rebalance_band) if (cur_q > 0 and raw_tgt_qty > 0) else self.cfg.rebalance_band
+            # Suppress uneconomical partial trims/top-ups & sub-scale entries while ALWAYS executing full exits (`raw_tgt_qty == 0`)!
+            if cur_q > 0 and raw_tgt_qty > 0 and (abs(raw_tgt_w - cur_w) < eff_band or delta_notional_cny < eff_min_notional):
                 eff_qty = cur_q
+            elif cur_q == 0 and raw_tgt_qty > 0 and eff_min_notional > 0.0 and (raw_tgt_qty * px * fx) < eff_min_notional * 0.96:
+                eff_qty = 0
             elif raw_tgt_qty < cur_q:
                 sellable = int(available_sellable_qty.get(sym, cur_q))
                 exec_sell = min(cur_q - raw_tgt_qty, (sellable // spec.lot_size) * spec.lot_size)
@@ -435,7 +504,9 @@ class AHStructuralAlphaStrategy:
                 )
                 effective_qtys[DEFENSIVE_BOND_SYMBOL] = cur_bond_q - sell_bond_lots * bond_spec.lot_size
             else:
-                add_lots = int(max(0.0, free_for_bond - cur_bond_val) // (bond_lot_cny * 1.003))
+                gap_bond_cny = max(0.0, free_for_bond - cur_bond_val)
+                min_sweep_cny = bond_lot_cny * max(1.0, float(self.cfg.bond_sweep_min_lots)) * 1.003
+                add_lots = int(gap_bond_cny // (bond_lot_cny * 1.003)) if gap_bond_cny >= min_sweep_cny else 0
                 effective_qtys[DEFENSIVE_BOND_SYMBOL] = cur_bond_q + add_lots * bond_spec.lot_size
         else:
             effective_qtys[DEFENSIVE_BOND_SYMBOL] = 0

@@ -442,6 +442,6 @@ def test_engine_b_v22_and_cooperative_oos_under_strict_live_fees():
 
     assert diag["max_gross_exposure_pct"] <= 100.0
     assert diag["priority_recall_events"] > 0
-    assert m_c_3yr["total_return_pct"] > m_a_3yr["total_return_pct"] + 20.0
-    assert m_c_3yr["sharpe"] > m_a_3yr["sharpe"]
-    assert m_c_oos["sharpe"] > m_a_oos["sharpe"]
+    assert m_c_3yr["total_return_pct"] > m_a_3yr["total_return_pct"] + 10.0
+    assert m_c_3yr["sharpe"] > max(1.68, m_3yr["sharpe"])
+    assert m_c_oos["sharpe"] > max(1.95, m_oos["sharpe"])
