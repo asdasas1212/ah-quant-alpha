@@ -7,6 +7,7 @@ Fallback: AKShare Eastmoney (`stock_zh_a_hist_em` / `fund_etf_hist_em` / `stock_
 from __future__ import annotations
 
 import datetime as dt
+import threading
 import time
 from dataclasses import dataclass, asdict
 from pathlib import Path
@@ -19,6 +20,126 @@ from ah_quant.universe import ASSET_BY_SYMBOL, AssetSpec, UNIVERSE
 
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "cache"
 HK_TZ = dt.timezone(dt.timedelta(hours=8))
+
+# Real-time HKEx quote overlay via LongPort OpenAPI (Tencent `qt.gtimg.cn` HK feed is ~15 minutes delayed!)
+_LP_QUOTE_LOCK = threading.Lock()
+_LP_QUOTE_CTX = None
+_LP_QUOTE_TOKEN = ""
+_LP_QUOTE_DISABLED_UNTIL = 0.0
+_LP_LAST_CACHE: Dict[str, Tuple[float, "LiveQuote"]] = {}
+_LP_DEPTH_CACHE: Dict[str, Tuple[float, float, float]] = {}
+
+
+def _get_longport_quote_ctx():
+    """Lazily create (and share per-process) a LongPort `QuoteContext`; returns `None` if unconfigured/offline."""
+    global _LP_QUOTE_CTX, _LP_QUOTE_TOKEN, _LP_QUOTE_DISABLED_UNTIL
+    if time.time() < _LP_QUOTE_DISABLED_UNTIL:
+        return None
+    try:
+        from ah_quant.broker.longport_adapter import LongPortPaperBroker
+        from longport.openapi import QuoteContext
+
+        lp = LongPortPaperBroker()
+        if not lp.is_configured():
+            return None
+        _ak, _sk, tk = lp._load_env()
+        with _LP_QUOTE_LOCK:
+            if _LP_QUOTE_CTX is None or _LP_QUOTE_TOKEN != tk:
+                _LP_QUOTE_CTX = QuoteContext(lp._make_config())
+                _LP_QUOTE_TOKEN = tk
+            return _LP_QUOTE_CTX
+    except Exception:
+        _LP_QUOTE_DISABLED_UNTIL = time.time() + 60.0
+        return None
+
+
+def fetch_longport_realtime_hk_quotes(
+    lp_symbols: List[str],
+    with_depth: bool = True,
+    ttl_seconds: float = 3.0,
+) -> Dict[str, "LiveQuote"]:
+    """
+    Fetch genuinely real-time HKEx quotes (`last_done` + exchange timestamp) from LongPort OpenAPI,
+    optionally with real L1 order book `bid1/ask1` via `depth()`. Uses a short per-symbol TTL cache and
+    paced `depth()` calls (<= ~8 req/s) to stay well inside LongPort's 10 req/s quote rate limit.
+    Returns `{}` on any failure so callers can fall back to the delayed Tencent feed.
+    """
+    syms = sorted({f"{int(s.split('.')[0])}.HK" for s in lp_symbols if s.endswith(".HK") and s.split(".")[0].isdigit()})
+    if not syms:
+        return {}
+    now_m = time.monotonic()
+    out: Dict[str, LiveQuote] = {}
+    need = [s for s in syms if s not in _LP_LAST_CACHE or (now_m - _LP_LAST_CACHE[s][0]) >= ttl_seconds]
+    for s in syms:
+        if s not in need:
+            out[s] = _LP_LAST_CACHE[s][1]
+    if need:
+        ctx = _get_longport_quote_ctx()
+        if ctx is None:
+            return out
+        try:
+            rows = ctx.quote(need)
+        except Exception:
+            return out
+        for r in rows:
+            try:
+                sym = str(r.symbol)
+                px = float(r.last_done or 0.0)
+                if px <= 0:
+                    continue
+                prev_c = float(r.prev_close or 0.0) or px
+                ts_obj = getattr(r, "timestamp", None)
+                if isinstance(ts_obj, dt.datetime):
+                    ts_s = (
+                        ts_obj.astimezone(HK_TZ).strftime("%Y-%m-%d %H:%M:%S")
+                        if ts_obj.tzinfo is not None
+                        else ts_obj.strftime("%Y-%m-%d %H:%M:%S")
+                    )
+                else:
+                    ts_s = str(ts_obj or "")
+                q = LiveQuote(
+                    symbol=sym,
+                    name=sym,
+                    market="HK",
+                    currency="HKD",
+                    price=px,
+                    prev_close=prev_c,
+                    open=float(r.open or 0.0) or px,
+                    high=float(r.high or 0.0) or px,
+                    low=float(r.low or 0.0) or px,
+                    volume=float(r.volume or 0.0),
+                    bid1=px,
+                    ask1=px,
+                    change_pct=round((px / prev_c - 1.0) * 100.0, 2) if prev_c > 0 else 0.0,
+                    timestamp=ts_s,
+                )
+                _LP_LAST_CACHE[sym] = (time.monotonic(), q)
+                out[sym] = q
+            except Exception:
+                continue
+
+    if with_depth and out:
+        ctx = _get_longport_quote_ctx()
+        for sym, q in list(out.items()):
+            hit = _LP_DEPTH_CACHE.get(sym)
+            if hit is not None and (time.monotonic() - hit[0]) < ttl_seconds:
+                b1, a1 = hit[1], hit[2]
+            elif ctx is not None:
+                try:
+                    dp = ctx.depth(sym)
+                    b1 = float(dp.bids[0].price) if dp.bids and dp.bids[0].price else 0.0
+                    a1 = float(dp.asks[0].price) if dp.asks and dp.asks[0].price else 0.0
+                    _LP_DEPTH_CACHE[sym] = (time.monotonic(), b1, a1)
+                    time.sleep(0.12)
+                except Exception:
+                    b1, a1 = 0.0, 0.0
+            else:
+                b1, a1 = 0.0, 0.0
+            if b1 > 0 and a1 > 0:
+                out[sym] = LiveQuote(**{**q.to_dict(), "bid1": min(b1, a1), "ask1": max(b1, a1)})
+            elif b1 > 0 or a1 > 0:
+                out[sym] = LiveQuote(**{**q.to_dict(), "bid1": b1, "ask1": a1})
+    return out
 
 
 def parse_quote_timestamp(ts_str: str, tz: dt.timezone = HK_TZ) -> Optional[dt.datetime]:
@@ -237,6 +358,32 @@ class MarketDataProvider:
                         change_pct=round((p / prev_c - 1.0) * 100.0, 2) if prev_c > 0 else 0.0,
                         timestamp=str(df.index[-1].date()),
                     )
+        # Overlay genuinely real-time LongPort HKEx last prices onto delayed (~15 min) Tencent HK quotes
+        hk_specs = [s for s in specs if s.market == "HK" and s.symbol in quotes]
+        if hk_specs:
+            lp_map = {f"{int(s.symbol.split('.')[0])}.HK": s for s in hk_specs}
+            rt = fetch_longport_realtime_hk_quotes(list(lp_map.keys()), with_depth=False)
+            for lp_sym, rq in rt.items():
+                spec = lp_map.get(lp_sym)
+                if spec is None:
+                    continue
+                old = quotes[spec.symbol]
+                quotes[spec.symbol] = LiveQuote(
+                    symbol=spec.symbol,
+                    name=old.name,
+                    market=old.market,
+                    currency=old.currency,
+                    price=rq.price,
+                    prev_close=rq.prev_close,
+                    open=rq.open,
+                    high=rq.high,
+                    low=rq.low,
+                    volume=rq.volume,
+                    bid1=rq.price,
+                    ask1=rq.price,
+                    change_pct=rq.change_pct,
+                    timestamp=rq.timestamp,
+                )
         return quotes
 
     def fetch_hk_l1_quotes(self, lp_symbols: List[str]) -> Dict[str, LiveQuote]:
@@ -296,6 +443,11 @@ class MarketDataProvider:
                 )
         except Exception:
             pass
+        # Overlay real-time LongPort last price + real L1 order book (Tencent HK feed is ~15 min delayed)
+        rt = fetch_longport_realtime_hk_quotes(clean_syms, with_depth=True)
+        for lp_sym, rq in rt.items():
+            old = out.get(lp_sym)
+            out[lp_sym] = LiveQuote(**{**rq.to_dict(), "name": old.name if old else lp_sym})
         return out
 
     def load_daily_history(

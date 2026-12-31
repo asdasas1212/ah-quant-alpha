@@ -479,6 +479,7 @@
       <span class="tele-item"><span id="led-cn" class="led standby"></span><span id="lbl-cn">沪深 休市</span></span>
       <span class="tele-item"><span id="led-hk" class="led standby"></span><span id="lbl-hk">港股 休市</span></span>
       <span class="tele-item hide-compact mono muted" id="lbl-countdown">--</span>
+      <span class="tele-item hide-compact mono muted" id="lbl-updated" title="盘中每10秒自动刷新 · 休市每60秒">--</span>
       <span class="tele-item">HKD/CNY <strong id="lbl-fx" class="mono" style="color:var(--ink)">0.8520</strong></span>
       <button class="icon-btn" onclick="exportTearsheet()" title="导出当前账户机构级风控与策略归因报告 (JSON)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -1000,6 +1001,7 @@
     /* ==================== STATE & UTILITIES ==================== */
     let currentAccount = 'longport_coop_paper';
     let currentView = 'desk';
+    let lastOverviewTs = 0;
     let navRangeDays = 0;
     let klineBars = 120;
     let cachedOverview = null;
@@ -1234,10 +1236,20 @@
     }
 
     /* ==================== DATA LOADING: DESK ==================== */
-    async function loadOverview() {
-      const res = await fetch('/api/overview?account_id=' + currentAccount);
+    async function loadOverview(opts = {}) {
+      const silent = !!opts.silent;
+      const reqAccount = currentAccount;
+      const res = await fetch('/api/overview?account_id=' + reqAccount);
       const data = await res.json();
+      if (silent && reqAccount !== currentAccount) return;
       cachedOverview = data;
+      lastOverviewTs = Date.now();
+      const updEl = document.getElementById('lbl-updated');
+      if (updEl) {
+        const live = data.hk_market_open || data.cn_market_open;
+        updEl.textContent = `${live ? '实时' : '休市'} · ${new Date().toTimeString().slice(0, 8)}`;
+        updEl.style.color = live ? 'var(--down)' : '';
+      }
 
       document.getElementById('led-cn').className = 'led ' + (data.cn_market_open ? 'open' : 'standby');
       document.getElementById('lbl-cn').textContent = '沪深 ' + (data.cn_market_open ? '交易中' : '休市');
@@ -1328,7 +1340,7 @@
       const nonCash = (data.allocation || []).find(a => a.symbol !== 'CASH');
       const defaultFallbackSym = isHfView ? '7266.HK' : '600036.SH';
       const firstSym = (nonCash && (nonCash.symbol !== 'CASH' ? nonCash.symbol : nonCash.chart_symbol)) || defaultFallbackSym;
-      loadKline(firstSym, (nonCash && nonCash.symbol) || firstSym);
+      if (!silent) loadKline(firstSym, (nonCash && nonCash.symbol) || firstSym);
     }
 
     function renderAllocationCard(alloc) {
@@ -2756,6 +2768,18 @@
     window.addEventListener('resize', () => redrawAllCanvases());
     loadOverview();
     setTimeout(() => { loadReplayStatus(); loadGateways(); }, 500);
+
+    /* ==================== LIVE AUTO-REFRESH (10s in session / 60s off-hours) ==================== */
+    let overviewBusy = false;
+    setInterval(async () => {
+      if (document.hidden || currentView !== 'desk' || overviewBusy) return;
+      const live = cachedOverview && (cachedOverview.hk_market_open || cachedOverview.cn_market_open);
+      const periodMs = live ? 10000 : 60000;
+      if (Date.now() - lastOverviewTs < periodMs - 500) return;
+      overviewBusy = true;
+      try { await loadOverview({ silent: true }); } catch (e) { /* transient network error, retry next tick */ }
+      finally { overviewBusy = false; }
+    }, 2000);
   </script>
 </body>
 </html>
